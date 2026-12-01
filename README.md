@@ -17,7 +17,7 @@ gamelib-mcp is single-user by design: one deployment serves one person's library
 
 ## MCP Tools
 
-33 tools. Any tool that acts on one game also takes `items=[...]` to do the same
+34 tools. Any tool that acts on one game also takes `items=[...]` to do the same
 thing in bulk in a single call — see [ADR 0004](docs/adr/0004-consolidated-tool-surface.md).
 
 | Tool | Description |
@@ -28,6 +28,7 @@ thing in bulk in a single call — see [ADR 0004](docs/adr/0004-consolidated-too
 | `discover_games` | Unified discovery: vibe filters, taste-match ranking (with matched-tag explanations), critic-score ranking, and backlog value picks |
 | `get_stats` | One rollup per call: `backlog`, `platforms`, `taste`, `spending`, or `series` |
 | `get_ratings` / `rate_game` | Read synced ratings; rate a game 0–10 directly, feeding the taste profile immediately |
+| `check_bundle` | Compare a pasted PC bundle tier against exact library matches and regional standalone offers, independent of retailer |
 | `get_wishlist` | Wishlist contents, or with `with_prices=True` current deals (Steam/GOG/Epic via IsThereAnyDeal, Switch via DekuDeals) |
 | `get_play_history` | What you actually played in a time window, per game |
 | `discover_series_gaps` | Unowned entries in series you own and rate highly (IGDB collections/franchises) |

@@ -35,6 +35,7 @@ from .lifecycle import lifespan
 from .protocol_telemetry import ClientEraLogMiddleware
 from .response_encoding import StructuredOnlyMiddleware, duplicate_text_content_enabled
 from .skill_resources import register_skill_resources
+from .tools.bundles import BundleGame
 from .tools.integrations import get_integration_status as _filter_integration_status
 from .tools.models import (
     AddGameToPlatformResponse,
@@ -957,6 +958,20 @@ async def split_game(
 # prices via upsert_game_prices, but game_prices is an idempotent server-side
 # cache overwritten in place, never user state — the same reading of the
 # spec's "does not modify its environment" as get_game_detail above.
+@mcp.tool(title="Check PC Game Bundle", annotations=DIAGNOSTIC_NETWORK_TOOL)
+async def check_bundle(
+    games: list[BundleGame], bundle_price: float, currency: str, country: str | None = None,
+) -> dict:
+    """Compare up to 20 pasted bundle titles against the library and regional offers.
+
+    Include edition in title and activation when known. Set wanted=false to
+    exclude a title from the savings calculation. No retailer URL is required.
+    """
+    from .tools.bundles import check_bundle as _check
+
+    return await _check(games, bundle_price, currency, country)
+
+
 @mcp.tool(title="Wishlist & Deals", annotations=DIAGNOSTIC_NETWORK_TOOL)
 async def get_wishlist(
     platform: str | None = None,
