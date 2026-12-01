@@ -231,6 +231,38 @@ register_skill_resources(mcp)
 
 # ── Tools ──────────────────────────────────────────────────────────────────────
 
+@mcp.tool(title="RomM Collections", annotations=DIAGNOSTIC_NETWORK_TOOL)
+async def list_romm_collections(
+    collection_id: int | None = None, limit: int = 50, offset: int = 0,
+) -> dict:
+    """List regular RomM collections, or page through member ROM IDs for one collection."""
+    from .data.romm_collections import list_romm_collections as _list
+
+    return await _list(collection_id, limit, offset)
+
+
+@mcp.tool(title="Create RomM Collection", annotations=ToolAnnotations(
+    read_only_hint=False, idempotent_hint=False, destructive_hint=False, open_world_hint=True,
+))
+async def create_romm_collection(name: str, rom_ids: list[int]) -> dict:
+    """Create a private collection with 1–100 exact RomM IDs. Use get_game_detail to find romm_rom_id."""
+    from .data.romm_collections import create_romm_collection as _create
+
+    return await _create(name, rom_ids)
+
+
+@mcp.tool(title="Edit RomM Collection Members", annotations=ToolAnnotations(
+    read_only_hint=False, idempotent_hint=True, destructive_hint=True, open_world_hint=True,
+))
+async def edit_romm_collection(
+    collection_id: int, action: Literal["add", "remove"], rom_ids: list[int],
+) -> dict:
+    """Add or remove 1–100 exact RomM IDs while preserving all other collection members."""
+    from .data.romm_collections import edit_romm_collection as _edit
+
+    return await _edit(collection_id, action, rom_ids)
+
+
 @mcp.tool(title="Search Games", annotations=READ_ONLY_TOOL)
 async def search_games(
     query: str | None = None,

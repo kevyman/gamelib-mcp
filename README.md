@@ -17,7 +17,7 @@ gamelib-mcp is single-user by design: one deployment serves one person's library
 
 ## MCP Tools
 
-33 tools. Any tool that acts on one game also takes `items=[...]` to do the same
+36 tools. Any tool that acts on one game also takes `items=[...]` to do the same
 thing in bulk in a single call — see [ADR 0004](docs/adr/0004-consolidated-tool-surface.md).
 
 | Tool | Description |
@@ -39,6 +39,9 @@ thing in bulk in a single call — see [ADR 0004](docs/adr/0004-consolidated-too
 | `add_game_to_platform` / `update_game` / `set_playtime` / `set_acquisition` | Manual ownership, metadata, playtime pins, and purchase records |
 | `merge_games` / `split_game` / `delete_game` | Identity repair |
 | `import_purchases` / `split_bundle_acquisition` | Storefront purchase history and bundle price splits |
+| `list_romm_collections` | List regular RomM collections or inspect member ROM IDs |
+| `create_romm_collection` | Create a private RomM collection and add exact ROM IDs |
+| `edit_romm_collection` | Add or remove exact ROM IDs from an existing collection |
 | `create_session_ingest_link` | Mint a single-use browser link for connecting a store/account session outside the chat — cookie pastes (Nintendo/Epic/Humble/Steam), single-value tokens (PSN/Xbox), and the Nintendo Parental Controls sign-in that enables Switch playtime |
 | `get_integration_status` | Per-platform integration health |
 | `get_scrape_config` / `manage_scrape_config` | Inspect or heal the declarative scrape config |
@@ -118,6 +121,10 @@ All configuration is via environment variables. Production starts from [.env.exa
 Create a [RomM Client API Token](https://github.com/rommapp/docs/blob/main/docs/developers/api-authentication.md) with `roms.read`, set both RomM variables in `.env`, and restart the server. If running in Docker, use a RomM URL reachable from inside the container. Run `sync(targets=["library"], platforms=["romm"])` to import immediately, or wait for the next library refresh. Check `get_sync_status` for the outcome.
 
 The import lists the ROMs visible to that token and records them under `romm`. It tracks each ROM by ID and keeps same-title entries separate. Use one RomM instance per library database, since ROM IDs are local to the instance. The sync imports catalog entries only.
+
+To manage regular collections, set `ROMM_COLLECTION_API_TOKEN` to a separate RomM Client API Token with `collections.read` and `collections.write`. These tools require HTTPS. The catalog continues to use `ROMM_API_TOKEN`. Collection tools can use the catalog token for reads if it has `collections.read`.
+
+Use `get_game_detail` to find each game's `romm_rom_id`. Membership edits use RomM's add/remove endpoints, available in RomM 5.4.1. Creation takes two API calls. If the second call fails, the tool reports the created collection ID so you can inspect it and add missing members.
 
 ## Docker
 
