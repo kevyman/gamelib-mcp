@@ -109,7 +109,7 @@ TABLE_ANNOTATIONS: dict[str, dict] = {
             ),
             "platform": (
                 "Canonical values (see platforms_registry.py): steam, epic, gog, "
-                "switch2, ps5, xbox, itchio, ea, ubisoft, other. NOTE: it's "
+                "switch2, ps5, xbox, romm, itchio, ea, ubisoft, other. NOTE: it's "
                 "'switch2', never 'switch' or 'nintendo' (those are just public "
                 "aliases some tools accept as input)."
             ),
@@ -446,7 +446,7 @@ GUIDANCE: tuple[str, ...] = (
     ),
     (
         "Canonical platform values come from platforms_registry.py: steam, epic, "
-        "gog, switch2, ps5, xbox, itchio, ea, ubisoft, other — note it's 'switch2', "
+        "gog, switch2, ps5, xbox, romm, itchio, ea, ubisoft, other — note it's 'switch2', "
         "never 'switch'."
     ),
 )

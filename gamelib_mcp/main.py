@@ -1335,7 +1335,7 @@ async def add_game_to_platform(
     Exactly one of name or game_id: name matches an EXACT name or CREATES a new
     game (a typo mints a phantom row rather than erroring); game_id targets an
     existing row and never creates (unknown id = error) — prefer it when
-    correcting. platform: steam, epic, gog, nintendo, switch2, ps5, itchio, xbox
+    correcting. platform: steam, epic, gog, nintendo, switch2, ps5, itchio, xbox, romm
     or other.
 
     identifier_type/identifier_value store an external ID; with owned=False only
