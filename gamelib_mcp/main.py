@@ -958,6 +958,21 @@ async def split_game(
 # prices via upsert_game_prices, but game_prices is an idempotent server-side
 # cache overwritten in place, never user state — the same reading of the
 # spec's "does not modify its environment" as get_game_detail above.
+@mcp.tool(title="Browse Active PC Bundles", annotations=DIAGNOSTIC_NETWORK_TOOL)
+async def browse_bundles(
+    country: str | None = None, bundle_id: int | None = None,
+    tier: int | None = None, limit: int = 10, offset: int = 0,
+) -> dict:
+    """Discover active PC game bundles across retailers, prioritized by wishlist matches.
+
+    Pass bundle_id to inspect game titles and library matches; tier is one-based.
+    Check retailer terms for cumulative tiers, pick limits, activation, and checkout price.
+    """
+    from .tools.bundles import browse_bundles as _browse
+
+    return await _browse(country, bundle_id, tier, limit, offset)
+
+
 @mcp.tool(title="Check PC Game Bundle", annotations=DIAGNOSTIC_NETWORK_TOOL)
 async def check_bundle(
     games: list[BundleGame], bundle_price: float, currency: str, country: str | None = None,

@@ -1,6 +1,7 @@
 """Read-only comparison of a user-supplied PC game bundle."""
 
 import asyncio
+import json
 import math
 import os
 import re
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..data.db import get_db
 from ..data.itad import fetch_bundle_prices, is_itad_configured
+from ..data.itad_bundles import CatalogBundle, CatalogGame, fetch_active_bundles
 from ..data.title_normalization import normalize_search_text
 
 _MAX_GAMES = 20
@@ -35,13 +37,12 @@ async def _library_matches(titles: list[str]) -> dict[str, dict[int, set[str]]]:
     # Exact title matching preserves edition suffixes and never turns a fuzzy
     # hit, a wishlist entry, or a similarly named ROM into store ownership.
     normalized = sorted({normalize_search_text(title) for title in titles})
-    placeholders = ", ".join("?" for _ in normalized)
     async with get_db() as db:
         rows = await db.execute_fetchall(
-            f"""SELECT g.id, g.name, gp.platform
+            """SELECT g.id, g.name, gp.platform
                FROM games g JOIN game_platforms gp ON gp.game_id = g.id
-               WHERE gp.owned = 1 AND g.name_normalized IN ({placeholders})""",
-            tuple(normalized),
+               WHERE gp.owned = 1 AND g.name_normalized IN (SELECT value FROM json_each(?))""",
+            (json.dumps(normalized),),
         )
     for row in rows:
         key = _title_key(row["name"])
@@ -155,4 +156,158 @@ async def check_bundle(
         "bundle_savings": float(standalone - Decimal(str(bundle_price)))
         if complete
         else None,
+    }
+
+
+def _bundle_games(bundle: CatalogBundle) -> list[CatalogGame]:
+    return list(
+        {game.id: game for tier in bundle.tiers for game in tier.games}.values()
+    )
+
+
+async def _wishlisted(keys: set[str]) -> set[str]:
+    normalized = sorted({normalize_search_text(title) for title in keys})
+    async with get_db() as db:
+        rows = await db.execute_fetchall(
+            """SELECT DISTINCT g.name FROM game_wishlist w JOIN games g ON g.id = w.game_id
+               WHERE g.name_normalized IN (SELECT value FROM json_each(?))""",
+            (json.dumps(normalized),),
+        )
+    return {_title_key(row["name"]) for row in rows} & keys
+
+
+def _catalog_summary(
+    bundle: CatalogBundle,
+    wishlisted: set[str],
+    matches: dict[str, dict[int, set[str]]],
+) -> dict:
+    games = _bundle_games(bundle)
+    wanted = [
+        game.title[:200] for game in games if _title_key(game.title) in wishlisted
+    ]
+    storefront_matches = sum(
+        sum(
+            bool(group & _PC_STORES)
+            for group in matches[_title_key(game.title)].values()
+        )
+        == 1
+        for game in games
+    )
+    return {
+        "verified_pc_match_count": storefront_matches,
+        "bundle_id": bundle.id,
+        "title": bundle.title[:200],
+        "retailer": bundle.page.name[:100],
+        "details": f"https://isthereanydeal.com/bundles/{bundle.id}/",
+        "expires_at": bundle.expiry,
+        "game_count": len(games),
+        "tier_count": len(bundle.tiers),
+        "wishlist_match_count": len(wanted),
+        "wishlist_matches": wanted[:5],
+        "wishlist_matches_truncated": len(wanted) > 5,
+        "has_unpriced_tier": any(tier.price is None for tier in bundle.tiers),
+        "tier_prices": [
+            {
+                "tier": index,
+                "price": tier.price.model_dump() if tier.price else None,
+                "addon": tier.addon,
+                "listed_game_count": len(tier.games),
+            }
+            for index, tier in enumerate(bundle.tiers[:10], 1)
+        ],
+        "tiers_truncated": len(bundle.tiers) > 10,
+    }
+
+
+async def browse_bundles(
+    country: str | None,
+    bundle_id: int | None,
+    tier: int | None,
+    limit: int,
+    offset: int,
+) -> dict:
+    country = (country or os.getenv("ITAD_COUNTRY") or "US").strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}", country):
+        raise ToolError("Supply a two-letter country, such as FR.")
+    if not 1 <= limit <= 20 or offset < 0:
+        raise ToolError("Use a limit from 1 to 20 and a nonnegative offset.")
+    if (bundle_id is not None and bundle_id < 1) or (
+        tier is not None and (not bundle_id or tier < 1)
+    ):
+        raise ToolError(
+            "Supply a positive bundle ID and an optional one-based tier index."
+        )
+    if not is_itad_configured():
+        raise ToolError("Set ITAD_API_KEY to browse active bundles.")
+    try:
+        async with asyncio.timeout(35):
+            bundles, catalog_truncated = await fetch_active_bundles(country)
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        raise ToolError(
+            "Could not read the IsThereAnyDeal bundle feed. Check the key and retry."
+        ) from None
+
+    bundles = [bundle for bundle in bundles if any(tier.games for tier in bundle.tiers)]
+    if bundle_id is not None:
+        bundle = next((bundle for bundle in bundles if bundle.id == bundle_id), None)
+        if bundle is None:
+            raise ToolError(
+                "Bundle ID was not found in the active regional feed returned by IsThereAnyDeal."
+            )
+        if tier is not None and tier > len(bundle.tiers):
+            raise ToolError(
+                "Tier is out of range. Inspect the bundle to see available tiers."
+            )
+        games = (
+            bundle.tiers[tier - 1].games if tier is not None else _bundle_games(bundle)
+        )
+        keys = {_title_key(game.title) for game in _bundle_games(bundle)}
+        wishlisted = await _wishlisted(keys)
+        visible_games = games[offset : offset + limit]
+        matches = await _library_matches(list(keys))
+        items = []
+        for game in visible_games:
+            key = _title_key(game.title)
+            candidates = matches[key].values()
+            platforms = set().union(*candidates)
+            items.append(
+                {
+                    "title": game.title[:200],
+                    "type": game.type,
+                    "wishlisted": key in wishlisted,
+                    "pc_storefronts": sorted(platforms & _PC_STORES),
+                    "ownership_ambiguous": sum(
+                        bool(group & _PC_STORES) for group in candidates
+                    )
+                    > 1,
+                    "playstation_played": "ps5" in platforms,
+                    "romm_available": "romm" in platforms,
+                }
+            )
+        return {
+            "country": country,
+            "bundle": _catalog_summary(bundle, wishlisted, matches),
+            "tier": tier,
+            "items": items,
+            "total": len(games),
+            "offset": offset,
+            "truncated": offset + limit < len(games),
+            "catalog_truncated": catalog_truncated,
+            "tier_note": "Games are listed as provided for each tier; check the retailer for cumulative tiers, pick limits, activation, and checkout price.",
+        }
+
+    keys = {
+        _title_key(game.title) for bundle in bundles for game in _bundle_games(bundle)
+    }
+    wishlisted = await _wishlisted(keys)
+    matches = await _library_matches(list(keys))
+    summaries = [_catalog_summary(bundle, wishlisted, matches) for bundle in bundles]
+    summaries.sort(key=lambda result: -result["wishlist_match_count"])
+    return {
+        "country": country,
+        "items": summaries[offset : offset + limit],
+        "total": len(summaries),
+        "offset": offset,
+        "truncated": offset + limit < len(summaries),
+        "catalog_truncated": catalog_truncated,
     }
