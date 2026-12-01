@@ -14,8 +14,11 @@ with os.getenv fallbacks, explicit httpx timeouts, and failures raised to
 the caller (the tool layer decides whether stale cache is acceptable).
 """
 
+import asyncio
 import logging
+import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -165,4 +168,106 @@ async def fetch_steam_prices(appids: list[int]) -> dict[int, PriceInfo]:
             result[appid] = replace(
                 best, history_low=low, history_low_currency=low_currency
             )
+    return result
+
+
+@dataclass(frozen=True)
+class BundleOffer:
+    price: float
+    currency: str
+    shop: str
+    activation: tuple[str, ...]
+    history_low: float | None
+    history_low_currency: str | None
+
+
+# Direct store purchases sometimes omit DRM. Infer activation only for these
+# storefronts when ITAD returned no explicit activation information.
+_DIRECT_ACTIVATION = {
+    "steam": "steam",
+    "gog": "gog",
+    "epic game store": "epic",
+    "epic games store": "epic",
+    "ea app": "ea",
+    "ubisoft store": "ubisoft",
+}
+_DRM_ACTIVATION = {"ea app": "ea", "origin": "ea", "ubisoft connect": "ubisoft", "uplay": "ubisoft"}
+
+
+def _bundle_offer(entry: dict, activation: str | None, currency: str) -> BundleOffer | None:
+    low, low_currency = _history_low(entry)
+    if low is not None and (not math.isfinite(low) or low < 0):
+        low, low_currency = None, None
+    offers = []
+    for deal in entry.get("deals") or []:
+        price = _best_deal([deal])
+        if price is None or price.currency != currency or not math.isfinite(price.price) or price.price < 0:
+            continue
+        drm = deal.get("drm")
+        if not isinstance(drm, list):
+            drm = []
+        names = {item["name"].casefold() for item in drm
+                 if isinstance(item, dict) and isinstance(item.get("name"), str)}
+        activations = {_DRM_ACTIVATION.get(name, name) for name in names}
+        if not activations and (direct := _DIRECT_ACTIVATION.get(price.shop.casefold())):
+            activations.add(direct)
+        if activation is None or activation in activations:
+            offers.append(BundleOffer(price.price, currency, price.shop[:100],
+                                      tuple(value[:40] for value in sorted(activations)[:8]), low, low_currency))
+    return min(offers, key=lambda offer: offer.price, default=None)
+
+
+async def fetch_bundle_prices(
+    selections: Mapping[str, tuple[str, str | None]], country: str, currency: str,
+) -> dict[str, tuple[str, BundleOffer | None]]:
+    """Resolve exact title matches and fetch comparable standalone PC prices."""
+    api_key = os.getenv("ITAD_API_KEY", "")
+    if not api_key or not selections:
+        return {}
+    slots = asyncio.Semaphore(4)
+    async with httpx.AsyncClient(
+        base_url=_ITAD_BASE,
+        timeout=_ITAD_TIMEOUT,
+        headers={"User-Agent": "gamelib-mcp/1.0", "ITAD-API-Key": api_key},
+    ) as client:
+        async def lookup(title: str) -> set[str] | None:
+            async with slots:
+                try:
+                    response = await client.get("/games/search/v1", params={"title": title, "results": 20})
+                    response.raise_for_status()
+                    payload = response.json()
+                except (httpx.HTTPError, ValueError):
+                    return None
+            if not isinstance(payload, list):
+                return None
+            key = " ".join(title.casefold().split())
+            return {
+                row["id"] for row in payload if isinstance(row, dict)
+                and isinstance(row.get("title"), str) and " ".join(row["title"].casefold().split()) == key
+                and isinstance(row.get("id"), str)
+            }
+
+        matches = await asyncio.gather(*(lookup(title) for title, _ in selections.values()))
+        resolved: dict[str, str] = {}
+        result: dict[str, tuple[str, BundleOffer | None]] = {}
+        for key, ids in zip(selections, matches, strict=True):
+            if ids is None:
+                result[key] = ("lookup_unavailable", None)
+            elif len(ids) == 1:
+                resolved[key] = next(iter(ids))
+            else:
+                result[key] = ("ambiguous_title" if ids else "title_not_found", None)
+        if not resolved:
+            return result
+        response = await client.post("/games/prices/v3", params={"country": country},
+                                     json=list(dict.fromkeys(resolved.values())))
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise ValueError("Invalid IsThereAnyDeal prices response")
+        entries = {entry["id"]: entry for entry in payload if isinstance(entry, dict)
+                   and isinstance(entry.get("id"), str)}
+    for key, gid in resolved.items():
+        offer = _bundle_offer(entries.get(gid, {}), selections[key][1], currency)
+        result[key] = ("priced" if offer else "no_comparable_offer", offer)
     return result
