@@ -1,0 +1,382 @@
+"""data/steam_review_quotes.py — Steam's most helpful player reviews, quoted.
+
+No real HTTP: the fetch tests patch ``_steam_get_json_with_retry`` (the one
+request seam, bypassing the shared gate) with a fake keyed on the request's
+params, and one test drives the real gate through an httpx.MockTransport
+under a virtual clock to pin the URL and query. The meta-KV cache is real —
+the caching tests are about it — so those run on the shared temp-DB harness.
+"""
+
+import json
+import unittest
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+from conftest import ToolDBTestCase, virtual_clock
+
+from gamelib_mcp.data import provider_health
+from gamelib_mcp.data import steam_review_quotes as quotes
+from gamelib_mcp.data.db import get_meta, set_meta
+
+_APPID = 1145350
+_ALL_TIME = 9223372036854775807
+_LONG = (
+    "A tight, generous action game whose every run teaches you something new; "
+    "the writing is sharp and the music carries the late game beautifully."
+)
+
+
+def _review(text: str = _LONG, *, voted_up: bool = True, **extra: Any) -> dict:
+    entry: dict[str, Any] = {
+        "recommendationid": "1",
+        "author": {"steamid": "76561198000000001", "playtime_at_review": 2520},
+        "language": "english",
+        "review": text,
+        "timestamp_created": 1710374400,  # 2024-03-14
+        "voted_up": voted_up,
+        "votes_up": 1234,
+        "weighted_vote_score": "0.9",
+        "steam_purchase": True,
+        "received_for_free": False,
+        "written_during_early_access": False,
+    }
+    entry.update(extra)
+    return entry
+
+
+class CleanReviewTextTests(unittest.TestCase):
+    def test_inline_bbcode_goes_without_fusing_or_spacing_words(self) -> None:
+        self.assertEqual(
+            quotes.clean_review_text("[b]Great[/b], [i]really[/i] [u]great[/u] [strike]bad[/strike]."),
+            "Great, really great bad.",
+        )
+
+    def test_block_bbcode_becomes_a_space(self) -> None:
+        raw = "[h1]Verdict[/h1]Buy it.[list][*]Fast[*]Fun[/list][hr][/hr][quote=Bob]Agreed[/quote]"
+        self.assertEqual(quotes.clean_review_text(raw), "Verdict Buy it. Fast Fun Agreed")
+        raw = "[table][tr][th]A[/th][td]B[/td][/tr][/table][code]x = 1[/code][noparse][b][/noparse]"
+        self.assertEqual(quotes.clean_review_text(raw), "A B x = 1")
+
+    def test_a_url_keeps_its_text(self) -> None:
+        self.assertEqual(
+            quotes.clean_review_text("See [url=https://example.test/guide]my guide[/url] first."),
+            "See my guide first.",
+        )
+
+    def test_a_spoiler_goes_whole_even_unclosed(self) -> None:
+        self.assertEqual(
+            quotes.clean_review_text("Good ending. [spoiler]Everyone dies.[/spoiler] Play it."),
+            "Good ending. Play it.",
+        )
+        self.assertEqual(
+            quotes.clean_review_text("Before. [SPOILER]the twist\nis that"), "Before."
+        )
+
+    def test_control_characters_drop_and_whitespace_collapses(self) -> None:
+        self.assertEqual(
+            quotes.clean_review_text("Line one\n\n\tline\x00 two\x07  \r\n end"),
+            "Line one line two end",
+        )
+
+    def test_brackets_that_are_not_bbcode_stay(self) -> None:
+        self.assertEqual(quotes.clean_review_text("[10/10] would play [again]"),
+                         "[10/10] would play [again]")
+
+    def test_a_non_string_is_empty(self) -> None:
+        for raw in (None, 12, ["text"], {"review": "x"}):
+            with self.subTest(raw=raw):
+                self.assertEqual(quotes.clean_review_text(raw), "")
+
+
+class ExcerptTests(unittest.TestCase):
+    def test_short_text_is_untouched(self) -> None:
+        self.assertEqual(quotes.excerpt("short"), ("short", False))
+
+    def test_long_text_is_cut_at_a_word_boundary(self) -> None:
+        text = ("word " * 200).strip()
+        cut, truncated = quotes.excerpt(text)
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(cut), quotes.REVIEW_EXCERPT_MAX_CHARS)
+        self.assertTrue(cut.endswith("word…"))
+
+    def test_trailing_punctuation_is_dropped_before_the_ellipsis(self) -> None:
+        text = "abc, " * 200
+        cut, _ = quotes.excerpt(text)
+        self.assertTrue(cut.endswith("abc…"))
+
+    def test_one_unbroken_run_is_cut_where_it_stands(self) -> None:
+        cut, truncated = quotes.excerpt("x" * 1000)
+        self.assertTrue(truncated)
+        self.assertEqual(len(cut), quotes.REVIEW_EXCERPT_MAX_CHARS)
+
+
+class ParseReviewTests(unittest.TestCase):
+    def test_the_item_shape(self) -> None:
+        item = quotes.parse_review(
+            _review(written_during_early_access=True, received_for_free=True),
+            appid=_APPID, recommended=True,
+        )
+        self.assertEqual(item, {
+            "recommended": True,
+            "text": _LONG,
+            "truncated": False,
+            "helpful_votes": 1234,
+            "hours_at_review": 42.0,
+            "created": "2024-03-14",
+            "early_access": True,
+            "free_copy": True,
+            "url": f"https://steamcommunity.com/profiles/76561198000000001/recommended/{_APPID}/",
+        })
+        self.assertNotIn("author", item)
+
+    def test_a_short_review_does_not_qualify(self) -> None:
+        self.assertIsNone(quotes.parse_review(_review("10/10"), appid=_APPID, recommended=True))
+        # the length is measured AFTER cleaning: markup does not count
+        padded = "[b]" + "ok " * 10 + "[/b]" + "[h1][/h1]" * 30
+        self.assertIsNone(quotes.parse_review(_review(padded), appid=_APPID, recommended=True))
+        exact = "y" * quotes.REVIEW_MIN_CHARS
+        self.assertIsNotNone(quotes.parse_review(_review(exact), appid=_APPID, recommended=True))
+
+    def test_a_review_from_the_other_side_is_dropped(self) -> None:
+        self.assertIsNone(quotes.parse_review(_review(voted_up=False), appid=_APPID, recommended=True))
+        self.assertIsNone(quotes.parse_review(_review(voted_up=True), appid=_APPID, recommended=False))
+        for odd in (None, 1, "true"):
+            with self.subTest(voted_up=odd):
+                self.assertIsNone(
+                    quotes.parse_review(_review(voted_up=odd), appid=_APPID, recommended=True)
+                )
+
+    def test_malformed_fields_degrade_to_null(self) -> None:
+        item = quotes.parse_review(
+            _review(
+                author="not a dict",
+                votes_up="lots",
+                timestamp_created="yesterday",
+                received_for_free="yes",
+                written_during_early_access=1,
+            ),
+            appid=_APPID, recommended=True,
+        )
+        assert item is not None
+        self.assertIsNone(item["helpful_votes"])
+        self.assertIsNone(item["hours_at_review"])
+        self.assertIsNone(item["created"])
+        self.assertIsNone(item["url"])
+        self.assertFalse(item["free_copy"])
+        self.assertFalse(item["early_access"])
+        item = quotes.parse_review(
+            _review(author={"playtime_at_review": True}, votes_up=-3, timestamp_created=0),
+            appid=_APPID, recommended=True,
+        )
+        assert item is not None
+        self.assertIsNone(item["hours_at_review"])
+        self.assertIsNone(item["helpful_votes"])
+        self.assertIsNone(item["created"])
+        for junk in (None, "review", 3, []):
+            with self.subTest(entry=junk):
+                self.assertIsNone(quotes.parse_review(junk, appid=_APPID, recommended=True))
+        self.assertIsNone(
+            quotes.parse_review(_review(review=None), appid=_APPID, recommended=True)
+        )
+
+    def test_the_profile_url_needs_an_all_digit_steamid(self) -> None:
+        def url(steamid: Any) -> str | None:
+            item = quotes.parse_review(
+                _review(author={"steamid": steamid}), appid=_APPID, recommended=True
+            )
+            assert item is not None
+            return item["url"]
+
+        self.assertEqual(
+            url(76561198000000001),
+            f"https://steamcommunity.com/profiles/76561198000000001/recommended/{_APPID}/",
+        )
+        for bad in ("7656/../evil", "", "abc", "７６５", None, True, "1 2"):
+            with self.subTest(steamid=bad):
+                self.assertIsNone(url(bad))
+
+    def test_qualifying_quotes_keep_steams_order_and_the_cap(self) -> None:
+        reviews = [
+            _review("short", recommendationid="a"),
+            _review(_LONG + " one", recommendationid="b"),
+            _review(_LONG + " wrong side", voted_up=False),
+            _review(_LONG + " two"),
+            _review(_LONG + " three"),
+        ]
+        items = quotes.qualifying_quotes(reviews, appid=_APPID, recommended=True)
+        self.assertEqual(len(items), quotes.REVIEW_QUOTES_PER_SIDE)
+        self.assertEqual([i["text"][-4:] for i in items], [" one", " two"])
+        self.assertEqual(quotes.qualifying_quotes("nope", appid=_APPID, recommended=True), [])
+
+
+class _FakeSteam:
+    """Answers each appreviews request by (review_type, day_range)."""
+
+    def __init__(self, answers: dict[tuple[str, int], Any]) -> None:
+        self.answers = answers
+        self.calls: list[tuple[str, dict]] = []
+
+    async def __call__(self, client, url, *, params, timeout):
+        self.calls.append((url, dict(params)))
+        answer = self.answers.get((params["review_type"], params["day_range"]))
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            return {"success": 1, "query_summary": {"num_reviews": 0}, "reviews": []}
+        return answer
+
+    def sides(self) -> list[tuple[str, int]]:
+        return sorted((p["review_type"], p["day_range"]) for _, p in self.calls)
+
+
+def _ok(*reviews: dict) -> dict:
+    return {"success": 1, "query_summary": {"num_reviews": len(reviews)}, "reviews": list(reviews)}
+
+
+class GetReviewQuotesTests(ToolDBTestCase):
+    def _steam(self, fake: _FakeSteam):
+        return patch.object(quotes, "_steam_get_json_with_retry", new=fake)
+
+    async def test_both_sides_come_back_as_the_payload(self) -> None:
+        fake = _FakeSteam({
+            ("positive", 365): _ok(_review(_LONG + " up")),
+            ("negative", 365): _ok(_review(_LONG + " down", voted_up=False)),
+        })
+        with self._steam(fake):
+            payload = await quotes.get_review_quotes(_APPID)
+        self.assertEqual(payload["source"], "steam")
+        self.assertEqual(payload["language"], "english")
+        self.assertEqual([q["recommended"] for q in payload["positive"]], [True])
+        self.assertEqual([q["recommended"] for q in payload["negative"]], [False])
+        # exactly one request per side, with the documented query
+        self.assertEqual(fake.sides(), [("negative", 365), ("positive", 365)])
+        url, params = fake.calls[0]
+        self.assertEqual(url, f"https://store.steampowered.com/appreviews/{_APPID}")
+        self.assertEqual(
+            {k: v for k, v in params.items() if k not in ("review_type",)},
+            {"json": 1, "filter": "all", "language": "english", "purchase_type": "all",
+             "day_range": 365, "num_per_page": 20},
+        )
+
+    async def test_the_all_time_fallback_fires_only_for_an_empty_side(self) -> None:
+        fake = _FakeSteam({
+            ("positive", 365): _ok(_review(_LONG)),
+            # last year holds only a joke one-liner: nothing QUALIFIES
+            ("negative", 365): _ok(_review("bad", voted_up=False)),
+            ("negative", _ALL_TIME): _ok(_review(_LONG + " old", voted_up=False)),
+        })
+        with self._steam(fake):
+            payload = await quotes.get_review_quotes(_APPID)
+        self.assertEqual(fake.sides(), [
+            ("negative", 365), ("negative", _ALL_TIME), ("positive", 365),
+        ])
+        self.assertEqual(len(payload["negative"]), 1)
+        self.assertTrue(payload["negative"][0]["text"].endswith(" old"))
+
+    async def test_one_empty_side_still_answers_with_the_other(self) -> None:
+        fake = _FakeSteam({("negative", 365): _ok(_review(voted_up=False))})
+        with self._steam(fake):
+            payload = await quotes.get_review_quotes(_APPID)
+        self.assertEqual(payload["positive"], [])
+        self.assertEqual(len(payload["negative"]), 1)
+        self.assertIn(("positive", _ALL_TIME), fake.sides())
+
+    async def test_nothing_quotable_is_a_cached_miss(self) -> None:
+        fake = _FakeSteam({})
+        with self._steam(fake):
+            self.assertIsNone(await quotes.get_review_quotes(_APPID))
+            calls = len(fake.calls)
+            # remembered: the second ask is served from the cache
+            self.assertIsNone(await quotes.get_review_quotes(_APPID))
+        self.assertEqual(calls, 4)
+        self.assertEqual(len(fake.calls), 4)
+        cached = json.loads(await get_meta(f"game_reviews:v1:{_APPID}"))
+        self.assertIsNone(cached["payload"])
+
+    async def test_a_failure_is_never_cached_and_says_so(self) -> None:
+        before = provider_health.failures("store")
+        fake = _FakeSteam({
+            ("positive", 365): httpx.ConnectError("down"),
+            ("negative", 365): _ok(_review(voted_up=False)),
+        })
+        with self._steam(fake):
+            payload = await quotes.get_review_quotes(_APPID)
+        self.assertIs(payload, quotes.REVIEW_QUOTES_FETCH_FAILED)
+        self.assertIsNone(await get_meta(f"game_reviews:v1:{_APPID}"))
+        self.assertGreater(provider_health.failures("store"), before)
+
+    async def test_success_other_than_one_is_a_failure_not_a_miss(self) -> None:
+        for answer in ({"success": 2}, {"success": 1, "reviews": "nope"}, ["not", "a", "dict"]):
+            with self.subTest(answer=answer):
+                fake = _FakeSteam({("positive", 365): answer})
+                with self._steam(fake):
+                    payload = await quotes.get_review_quotes(_APPID)
+                self.assertIs(payload, quotes.REVIEW_QUOTES_FETCH_FAILED)
+                self.assertIsNone(await get_meta(f"game_reviews:v1:{_APPID}"))
+
+    async def test_a_stale_copy_is_served_when_the_refresh_fails(self) -> None:
+        stale = {"source": "steam", "language": "english",
+                 "positive": [{"recommended": True, "text": "old"}], "negative": []}
+        fetched_at = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+        key = f"game_reviews:v1:{_APPID}"
+        await set_meta(key, json.dumps({"fetched_at": fetched_at, "payload": stale}))
+        fake = _FakeSteam({("positive", 365): httpx.ReadTimeout("slow"),
+                           ("negative", 365): httpx.ReadTimeout("slow")})
+        with self._steam(fake):
+            payload = await quotes.get_review_quotes(_APPID)
+        self.assertEqual(payload, stale)
+        # the stale entry is left as it was: nothing new was written down
+        self.assertEqual(json.loads(await get_meta(key))["fetched_at"], fetched_at)
+
+    async def test_a_fresh_cache_answers_without_a_request(self) -> None:
+        fresh = {"source": "steam", "language": "english", "positive": [],
+                 "negative": [{"recommended": False, "text": "cached"}]}
+        await set_meta(
+            f"game_reviews:v1:{_APPID}",
+            json.dumps({"fetched_at": datetime.now(UTC).isoformat(), "payload": fresh}),
+        )
+        fake = _FakeSteam({})
+        with self._steam(fake):
+            self.assertEqual(await quotes.get_review_quotes(_APPID), fresh)
+        self.assertEqual(fake.calls, [])
+
+    async def test_its_own_cache_namespace_beside_the_media_cache(self) -> None:
+        from gamelib_mcp.data import media
+
+        self.assertEqual(quotes._cache_key(_APPID), f"game_reviews:v1:{_APPID}")
+        self.assertEqual(quotes.REVIEW_QUOTES_CACHE_VERSION, "v1")
+        self.assertNotIn("game_media", quotes._cache_key(_APPID))
+        self.assertEqual(media.MEDIA_CACHE_VERSION, "v5")
+
+
+class RealGateRequestTests(ToolDBTestCase):
+    async def test_the_request_goes_through_the_steam_gate_to_appreviews(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            side = request.url.params["review_type"]
+            body = _ok(_review(_LONG, voted_up=side == "positive"))
+            return httpx.Response(200, json=body)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            with virtual_clock("gamelib_mcp.data.steam_store"):
+                payload = await quotes.get_review_quotes(_APPID, client=client)
+        finally:
+            await client.aclose()
+        self.assertEqual(len(payload["positive"]), 1)
+        self.assertEqual(len(payload["negative"]), 1)
+        self.assertEqual(len(seen), 2)
+        for request in seen:
+            self.assertEqual(request.url.host, "store.steampowered.com")
+            self.assertEqual(request.url.path, f"/appreviews/{_APPID}")
+            self.assertEqual(request.url.params["filter"], "all")
+            self.assertEqual(request.url.params["language"], "english")
+            self.assertEqual(request.url.params["num_per_page"], "20")
+
+
+if __name__ == "__main__":
+    unittest.main()
