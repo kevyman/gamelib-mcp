@@ -272,6 +272,11 @@ EVAL_CARD_HTML = (
     color: var(--gl-muted);
   }
   .rev-link { margin-top: 2px; }
+  /* The breakdown lists every quote, the face's included: while it is on
+     screen (fullscreen, or the in-place disclosure open) the face block
+     steps aside so no quote reads twice. */
+  html[data-display-mode="fullscreen"] .ev-pkg.has-bd .ev-revs,
+  .ev-pkg.bd-open .ev-revs { display: none; }
   .rev-attr { margin-top: 10px; font-size: var(--gl-cap); line-height: var(--gl-cap-lh); color: var(--gl-muted); }
   .ev-prov {
     display: flex;
@@ -899,6 +904,12 @@ EVAL_CARD_HTML = (
     var sides = reviewSides(block);
     return sides.positive.length + sides.negative.length;
   }
+  /* The face shows the top quote of each side; the breakdown adds only
+     what is beyond that. */
+  function reviewsBeyondFace(block) {
+    var sides = reviewSides(block);
+    return Math.max(0, sides.positive.length - 1) + Math.max(0, sides.negative.length - 1);
+  }
   /* One muted line from what the review carries: "1.2k found helpful",
      "42h played at review", the day, then the Early access / Free copy
      flags. */
@@ -1265,7 +1276,7 @@ EVAL_CARD_HTML = (
       || named(pkg.anchors).length
       || named(pkg.comparisons).length
       || hasStudio(ped)
-      || reviewCount(pkg.player_reviews) > 0
+      || reviewsBeyondFace(pkg.player_reviews) > 0
       || list((pkg.past || {}).items).length);
   }
   function breakdownNode(parent, pkg) {
@@ -1311,6 +1322,16 @@ EVAL_CARD_HTML = (
     d.button.classList.add("act-breakdown");
     d.button.classList.add("btn");
     d.button.classList.add("primary");
+    // .bd-open on the card while the in-place breakdown shows, so the face's
+    // review block steps aside (CSS). Two ways it opens: a click (the
+    // shared handler runs first, this one reads the state it left) and a
+    // refused fullscreen request, which reopens through d.setOpen later.
+    function syncOpen() {
+      wrap.classList.toggle("bd-open", d.button.getAttribute("aria-expanded") === "true");
+    }
+    d.button.addEventListener("click", syncOpen);
+    var setOpen = d.setOpen;
+    d.setOpen = function (open) { setOpen(open); syncOpen(); };
     if (appid) storeButton(row, appid);
     wrap.appendChild(row);
     return d.body;
@@ -1385,6 +1406,7 @@ EVAL_CARD_HTML = (
       wrap.appendChild(inPlaceBody);
     }
     if (more) {
+      wrap.classList.add("has-bd");
       var fs = el("div", "fs-breakdown");
       flow.appendChild(fs);
       fullscreenBreakdown = { node: fs, pkg: pkg, built: false };

@@ -1604,7 +1604,10 @@ _REVIEWS_PROBE = r"""
     out.prevented = ev.defaultPrevented;
     var opened = sent("ui/open-link");
     out.opened = opened.length ? opened[opened.length - 1].params.url : null;
+    out.hasBd = card.classList.contains("has-bd");
+    out.openBefore = card.classList.contains("bd-open");
     q(card, ".act-breakdown").click();
+    out.openAfter = card.classList.contains("bd-open");
     var bd = q(card, ".disclosure-inner");
     out.breakdown = bd.children.map(function (c) {
       var t = q(c, ".section-title");
@@ -1616,6 +1619,8 @@ _REVIEWS_PROBE = r"""
     })[0];
     out.bdQuotes = quotes(sec);
     out.bdAttr = txt(q(sec, ".rev-attr"));
+    q(card, ".act-breakdown").click();
+    out.openClosed = card.classList.contains("bd-open");
 
     render(withReviews({ source: "steam", language: "english", positive: [],
                          negative: [REVIEWS.negative[0]] }));
@@ -1633,6 +1638,11 @@ _REVIEWS_PROBE = r"""
                             player_reviews: REVIEWS, errors: [] } };
     render(bare);
     out.bareActions = q(root, ".actions") ? q(root, ".actions").children.map(txt) : null;
+    bare.package.player_reviews = { source: "steam", language: "english",
+                                    positive: [REVIEWS.positive[0]], negative: [REVIEWS.negative[0]] };
+    render(bare);
+    out.bareFaceOnly = [q(root, ".actions") ? "row" : null, q(root, ".ev-revs") ? "face" : null,
+                        q(root, ".eval").classList.contains("has-bd")];
     bare.package.player_reviews = null;
     render(bare);
     out.bareNoReviews = q(root, ".actions") ? "row" : null;
@@ -1717,9 +1727,19 @@ class PlayerReviewsRenderTests(unittest.TestCase):
     def test_nothing_quotable_renders_nothing(self) -> None:
         self.assertEqual(self.out["absent"], [None] * 5)
 
-    def test_reviews_count_as_breakdown_content(self) -> None:
+    def test_reviews_count_as_breakdown_content_only_beyond_the_face(self) -> None:
+        # two per side: the breakdown adds the second of each
         self.assertEqual(self.out["bareActions"], ["Full breakdown▾"])
+        # one per side: the face already shows everything — no button from
+        # the reviews alone, and nothing for the fullscreen rule to hide
+        self.assertEqual(self.out["bareFaceOnly"], [None, "face", False])
         self.assertIsNone(self.out["bareNoReviews"])
+
+    def test_the_face_steps_aside_while_the_breakdown_shows(self) -> None:
+        # the in-place disclosure toggles .bd-open on the card, both ways
+        self.assertTrue(self.out["hasBd"])
+        self.assertEqual([self.out["openBefore"], self.out["openAfter"], self.out["openClosed"]],
+                         [False, True, False])
 
     def test_a_failed_fetch_is_one_plain_sentence_and_silent_beside_data(self) -> None:
         self.assertEqual(self.out["failedNotice"], "Couldn't load player reviews from Steam.")
@@ -1736,6 +1756,19 @@ class PlayerReviewsCssTests(unittest.TestCase):
         for selector, body in rules:
             with self.subTest(selector=selector.strip()):
                 self.assertNotRegex(body, r"--gl-(?:good|bad|ok|tier|ribbon|rarity)")
+
+    def test_the_face_hides_in_fullscreen_and_under_an_open_breakdown(self) -> None:
+        css = widget_css(apps_eval.EVAL_CARD_HTML)
+        self.assertIn('html[data-display-mode="fullscreen"] .ev-pkg.has-bd .ev-revs,\n'
+                      "  .ev-pkg.bd-open .ev-revs { display: none; }", css)
+        html = apps_eval.EVAL_CARD_HTML
+        # the breakdown's own section keeps the attribution line
+        start = html.index("function reviewsBreakdown(")
+        self.assertIn("reviewsAttribution(block)", html[start:html.index("\n  }\n", start)])
+        # a refused fullscreen reopens through d.setOpen: wrapped to sync too
+        actions = html[html.index("function actionsNode("):html.index("function syncDisplayMode(")]
+        self.assertIn('d.button.addEventListener("click", syncOpen);', actions)
+        self.assertIn("d.setOpen = function (open) { setOpen(open); syncOpen(); };", actions)
 
     def test_the_face_clamps_to_five_lines_at_the_type_scale(self) -> None:
         css = widget_css(apps_eval.EVAL_CARD_HTML)

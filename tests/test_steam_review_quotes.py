@@ -80,9 +80,32 @@ class CleanReviewTextTests(unittest.TestCase):
             "Line one line two end",
         )
 
+    def test_tags_with_attributes_and_the_rest_of_steams_set_go(self) -> None:
+        cases = {
+            "[table noborder=1 equalcells=1][tr][td]Fast[/td][/tr][/table]": "Fast",
+            "[list=1][*]One[*]Two[/list]": "One Two",
+            "[h4]Four[/h4][h5]Five[/h5][h6]Six[/h6]": "Four Five Six",
+            "[b ]bold[/b] and [i=x]it[/i]": "bold and it",
+            "[quote=Bob;123456]Agreed[/quote]": "Agreed",
+            "[spoiler=hidden]secret[/spoiler] shown": "shown",
+            "Watch [previewyoutube=dQw4w9WgXcQ;full][/previewyoutube] this": "Watch this",
+            "Pic: [img]https://example.test/a.png[/img] done": "Pic: done",
+            "[IMG width=20]https://example.test/b.png[/img]ok": "ok",
+        }
+        for raw, clean in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(quotes.clean_review_text(raw), clean)
+
+    def test_format_characters_drop_before_the_length_check(self) -> None:
+        self.assertEqual(quotes.clean_review_text("a\u202eb\u200bc\ufeffd\u2066e"), "abcde")
+        padded = "lol" + "\u200b" * 150
+        self.assertEqual(quotes.clean_review_text(padded), "lol")
+        self.assertIsNone(quotes.parse_review(_review(padded), appid=_APPID, recommended=True))
+
     def test_brackets_that_are_not_bbcode_stay(self) -> None:
         self.assertEqual(quotes.clean_review_text("[10/10] would play [again]"),
                          "[10/10] would play [again]")
+        self.assertEqual(quotes.clean_review_text("[i think so] [b-side]"), "[i think so] [b-side]")
 
     def test_a_non_string_is_empty(self) -> None:
         for raw in (None, 12, ["text"], {"review": "x"}):
@@ -210,6 +233,24 @@ class ParseReviewTests(unittest.TestCase):
         self.assertEqual([i["text"][-4:] for i in items], [" one", " two"])
         self.assertEqual(quotes.qualifying_quotes("nope", appid=_APPID, recommended=True), [])
 
+    def test_a_top_up_keeps_earlier_picks_first_and_skips_duplicates(self) -> None:
+        seen: set[str] = set()
+        first = quotes.qualifying_quotes(
+            [_review(_LONG + " recent", recommendationid="r1")],
+            appid=_APPID, recommended=True, seen_ids=seen,
+        )
+        self.assertEqual(seen, {"r1"})
+        topped = quotes.qualifying_quotes(
+            [
+                _review(_LONG + " recent again", recommendationid="r1"),   # same id
+                _review(_LONG + " recent", recommendationid=None),         # same text, no id
+                _review(_LONG + " old", recommendationid="r2"),
+                _review(_LONG + " older", recommendationid="r3"),
+            ],
+            appid=_APPID, recommended=True, already=first, seen_ids=seen,
+        )
+        self.assertEqual([q["text"] for q in topped], [_LONG + " recent", _LONG + " old"])
+
 
 class _FakeSteam:
     """Answers each appreviews request by (review_type, day_range)."""
@@ -241,16 +282,18 @@ class GetReviewQuotesTests(ToolDBTestCase):
 
     async def test_both_sides_come_back_as_the_payload(self) -> None:
         fake = _FakeSteam({
-            ("positive", 365): _ok(_review(_LONG + " up")),
-            ("negative", 365): _ok(_review(_LONG + " down", voted_up=False)),
+            ("positive", 365): _ok(_review(_LONG + " up", recommendationid="1"),
+                                   _review(_LONG + " up 2", recommendationid="2")),
+            ("negative", 365): _ok(_review(_LONG + " down", voted_up=False, recommendationid="3"),
+                                   _review(_LONG + " down 2", voted_up=False, recommendationid="4")),
         })
         with self._steam(fake):
             payload = await quotes.get_review_quotes(_APPID)
         self.assertEqual(payload["source"], "steam")
         self.assertEqual(payload["language"], "english")
-        self.assertEqual([q["recommended"] for q in payload["positive"]], [True])
-        self.assertEqual([q["recommended"] for q in payload["negative"]], [False])
-        # exactly one request per side, with the documented query
+        self.assertEqual([q["recommended"] for q in payload["positive"]], [True, True])
+        self.assertEqual([q["recommended"] for q in payload["negative"]], [False, False])
+        # a full side needs exactly one request, with the documented query
         self.assertEqual(fake.sides(), [("negative", 365), ("positive", 365)])
         url, params = fake.calls[0]
         self.assertEqual(url, f"https://store.steampowered.com/appreviews/{_APPID}")
@@ -260,28 +303,40 @@ class GetReviewQuotesTests(ToolDBTestCase):
              "day_range": 365, "num_per_page": 20},
         )
 
-    async def test_the_all_time_fallback_fires_only_for_an_empty_side(self) -> None:
+    async def test_the_all_time_top_up_fires_only_for_a_short_side(self) -> None:
         fake = _FakeSteam({
-            ("positive", 365): _ok(_review(_LONG)),
-            # last year holds only a joke one-liner: nothing QUALIFIES
-            ("negative", 365): _ok(_review("bad", voted_up=False)),
-            ("negative", _ALL_TIME): _ok(_review(_LONG + " old", voted_up=False)),
+            # a full side: two quotable reviews, no second request
+            ("positive", 365): _ok(_review(_LONG + " a", recommendationid="p1"),
+                                   _review(_LONG + " b", recommendationid="p2")),
+            # a short side: one quotable review (and a joke one-liner) — the
+            # all-time page tops it up, skipping the review already picked
+            ("negative", 365): _ok(_review("bad", voted_up=False),
+                                   _review(_LONG + " recent", voted_up=False, recommendationid="n1")),
+            ("negative", _ALL_TIME): _ok(
+                _review(_LONG + " recent", voted_up=False, recommendationid="n1"),
+                _review(_LONG + " old", voted_up=False, recommendationid="n2"),
+                _review(_LONG + " older", voted_up=False, recommendationid="n3"),
+            ),
         })
         with self._steam(fake):
             payload = await quotes.get_review_quotes(_APPID)
         self.assertEqual(fake.sides(), [
             ("negative", 365), ("negative", _ALL_TIME), ("positive", 365),
         ])
-        self.assertEqual(len(payload["negative"]), 1)
-        self.assertTrue(payload["negative"][0]["text"].endswith(" old"))
+        self.assertEqual([q["text"] for q in payload["negative"]],
+                         [_LONG + " recent", _LONG + " old"])
+        self.assertEqual(len(payload["positive"]), 2)
 
-    async def test_one_empty_side_still_answers_with_the_other(self) -> None:
-        fake = _FakeSteam({("negative", 365): _ok(_review(voted_up=False))})
+    async def test_an_empty_side_is_filled_from_all_time(self) -> None:
+        fake = _FakeSteam({
+            ("positive", 365): _ok(_review(_LONG + " x", recommendationid="p1"),
+                                   _review(_LONG + " y", recommendationid="p2")),
+            ("negative", _ALL_TIME): _ok(_review(_LONG + " old", voted_up=False)),
+        })
         with self._steam(fake):
             payload = await quotes.get_review_quotes(_APPID)
-        self.assertEqual(payload["positive"], [])
-        self.assertEqual(len(payload["negative"]), 1)
-        self.assertIn(("positive", _ALL_TIME), fake.sides())
+        self.assertEqual([q["text"] for q in payload["negative"]], [_LONG + " old"])
+        self.assertEqual(len(fake.calls), 3)
 
     async def test_nothing_quotable_is_a_cached_miss(self) -> None:
         fake = _FakeSteam({})
@@ -357,8 +412,9 @@ class RealGateRequestTests(ToolDBTestCase):
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            side = request.url.params["review_type"]
-            body = _ok(_review(_LONG, voted_up=side == "positive"))
+            up = request.url.params["review_type"] == "positive"
+            body = _ok(_review(_LONG + " one", voted_up=up, recommendationid="1"),
+                       _review(_LONG + " two", voted_up=up, recommendationid="2"))
             return httpx.Response(200, json=body)
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -367,8 +423,8 @@ class RealGateRequestTests(ToolDBTestCase):
                 payload = await quotes.get_review_quotes(_APPID, client=client)
         finally:
             await client.aclose()
-        self.assertEqual(len(payload["positive"]), 1)
-        self.assertEqual(len(payload["negative"]), 1)
+        self.assertEqual(len(payload["positive"]), 2)
+        self.assertEqual(len(payload["negative"]), 2)
         self.assertEqual(len(seen), 2)
         for request in seen:
             self.assertEqual(request.url.host, "store.steampowered.com")

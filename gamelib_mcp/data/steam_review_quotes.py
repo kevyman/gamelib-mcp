@@ -9,8 +9,11 @@ and the author reduced to a profile link (never a name or persona).
 
 Two requests per game (one per side, concurrently, through the shared Steam
 request gate), ``filter=all`` — Steam's own helpfulness ranking, whose order
-is kept as given — over the last year. A side that yields nothing quotable is
-asked once more over all time. Cached in the meta KV under its own key
+is kept as given — over the last year. A side whose last-year page yields
+fewer than ``REVIEW_QUOTES_PER_SIDE`` quotable reviews is topped up from ONE
+all-time page (at most two requests per side): the recent quotes keep their
+place first, and an all-time review already shown is skipped (same
+``recommendationid``, or the same text). Cached in the meta KV under its own key
 namespace and version (``game_reviews:v1:<appid>``, 7 days), through
 data/media.py's ``_cached``: a failed refresh serves the stale copy and is
 never written down, a genuine "no reviews" is a 24h miss.
@@ -73,38 +76,59 @@ def _cache_key(appid: int) -> str:
 
 # ── Text cleaning (pure) ─────────────────────────────────────────────────────
 
+# Steam BBCode tags may carry attributes: "[url=…]", "[quote=author;id]",
+# "[list=1]", "[table noborder=1 equalcells=1]", "[previewyoutube=ID;full]".
+_ATTRS = r"(?:[= ][^\]\n]*)?"
+# The one-letter tags take only "=…" or bare whitespace ("[b ]"), so a
+# reviewer's own bracketed aside ("[i think so]") is left alone.
+_SHORT_ATTRS = r"(?:=[^\]\n]*|[ \t]+)?"
 # A spoiler goes whole, content included; an unclosed one takes the rest of
 # the review with it — a spoiler must never leak because its author forgot
 # the closing tag.
-_SPOILER = re.compile(r"\[spoiler\].*?(?:\[/spoiler\]|$)", re.IGNORECASE | re.DOTALL)
+_SPOILER = re.compile(
+    r"\[spoiler" + _ATTRS + r"\].*?(?:\[/spoiler\]|$)", re.IGNORECASE | re.DOTALL
+)
+# Embeds go whole too: an image's url and a video embed's (empty) body are
+# not words anyone wrote.
+_EMBEDS = re.compile(
+    r"\[(img|previewyoutube)" + _ATTRS + r"\].*?\[/\1\]", re.IGNORECASE | re.DOTALL
+)
 # Inline markup disappears (no space: "[b]good[/b]," stays "good,").
 _INLINE_TAGS = re.compile(
-    r"\[/?(?:b|i|u|strike|noparse|url(?:=[^\]\n]*)?)\]", re.IGNORECASE
+    r"\[/?(?:[biu]" + _SHORT_ATTRS + r"|(?:strike|noparse|url)" + _ATTRS + r")\]",
+    re.IGNORECASE,
 )
 # Block markup becomes a space so the words either side never fuse.
 _BLOCK_TAGS = re.compile(
-    r"\[/?(?:h[1-3]|list|olist|\*|quote(?:=[^\]\n]*)?|code|table|tr|td|th|hr|img)\]",
+    r"\[/?(?:h[1-6]|list|olist|\*|quote|code|table|tr|td|th|hr|img|previewyoutube|spoiler)"
+    + _ATTRS + r"\]",
     re.IGNORECASE,
 )
 _WHITESPACE = re.compile(r"\s+")
+# Dropped outright: control characters (Cc) and the invisible format
+# characters (Cf — zero-width spaces, bidi overrides, the BOM), so neither
+# can pad a one-liner past REVIEW_MIN_CHARS or reorder the quote on the card.
+_DROPPED_CATEGORIES = frozenset({"Cc", "Cf"})
 
 
 def clean_review_text(raw: Any) -> str:
     """Review text as one plain paragraph: BBCode gone, whitespace collapsed.
 
-    ``[url=X]text[/url]`` keeps its text; ``[spoiler]…[/spoiler]`` is removed
-    with its content; control characters are dropped. Never raises — a
-    non-string is the empty string.
+    ``[url=X]text[/url]`` keeps its text; ``[spoiler]…[/spoiler]``,
+    ``[img]…[/img]`` and ``[previewyoutube=…][/previewyoutube]`` are removed
+    with their content; control and format characters (Cc, Cf) are dropped.
+    Never raises — a non-string is the empty string.
     """
     if not isinstance(raw, str):
         return ""
     text = _SPOILER.sub(" ", raw)
+    text = _EMBEDS.sub(" ", text)
     text = _INLINE_TAGS.sub("", text)
     text = _BLOCK_TAGS.sub(" ", text)
     text = "".join(
         " " if ch.isspace() else ch
         for ch in text
-        if ch.isspace() or unicodedata.category(ch) != "Cc"
+        if ch.isspace() or unicodedata.category(ch) not in _DROPPED_CATEGORIES
     )
     return _WHITESPACE.sub(" ", text).strip()
 
@@ -196,18 +220,46 @@ def parse_review(entry: Any, *, appid: int, recommended: bool) -> dict | None:
     }
 
 
-def qualifying_quotes(reviews: Any, *, appid: int, recommended: bool) -> list[dict]:
-    """The first ``REVIEW_QUOTES_PER_SIDE`` qualifying reviews, in Steam's order."""
-    quotes: list[dict] = []
+def _review_id(entry: dict) -> str | None:
+    rid = entry.get("recommendationid")
+    if isinstance(rid, bool) or not isinstance(rid, str | int):
+        return None
+    text = str(rid).strip()
+    return text or None
+
+
+def qualifying_quotes(
+    reviews: Any,
+    *,
+    appid: int,
+    recommended: bool,
+    already: list[dict] | None = None,
+    seen_ids: set[str] | None = None,
+) -> list[dict]:
+    """Fill up to ``REVIEW_QUOTES_PER_SIDE`` qualifying reviews, in Steam's order.
+
+    ``already`` (kept first, never reordered) and ``seen_ids`` carry a
+    previous page's picks: a review whose ``recommendationid`` is in
+    ``seen_ids``, or whose excerpt equals one already picked (the fallback
+    when an id is missing), is a duplicate and skipped. ``seen_ids`` is
+    updated in place.
+    """
+    quotes: list[dict] = list(already or [])
+    ids = seen_ids if seen_ids is not None else set()
     if not isinstance(reviews, list):
         return quotes
     for entry in reviews:
+        if len(quotes) >= REVIEW_QUOTES_PER_SIDE:
+            break
         item = parse_review(entry, appid=appid, recommended=recommended)
         if item is None:
             continue
+        rid = _review_id(entry)
+        if (rid is not None and rid in ids) or any(q["text"] == item["text"] for q in quotes):
+            continue
+        if rid is not None:
+            ids.add(rid)
         quotes.append(item)
-        if len(quotes) >= REVIEW_QUOTES_PER_SIDE:
-            break
     return quotes
 
 
@@ -267,12 +319,19 @@ async def _fetch_side(
     client: httpx.AsyncClient, appid: int, *, recommended: bool
 ) -> list[dict]:
     review_type = "positive" if recommended else "negative"
+    seen_ids: set[str] = set()
     reviews = await _request_side(client, appid, review_type, _RECENT_DAY_RANGE)
-    quotes = qualifying_quotes(reviews, appid=appid, recommended=recommended)
-    if quotes:
+    quotes = qualifying_quotes(
+        reviews, appid=appid, recommended=recommended, seen_ids=seen_ids
+    )
+    if len(quotes) >= REVIEW_QUOTES_PER_SIDE:
         return quotes
+    # A short side is topped up from one all-time page; the recent picks
+    # keep their place and are never repeated.
     reviews = await _request_side(client, appid, review_type, _ALL_TIME_DAY_RANGE)
-    return qualifying_quotes(reviews, appid=appid, recommended=recommended)
+    return qualifying_quotes(
+        reviews, appid=appid, recommended=recommended, already=quotes, seen_ids=seen_ids
+    )
 
 
 async def _fetch_review_quotes(
