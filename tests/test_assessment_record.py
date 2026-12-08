@@ -2662,7 +2662,7 @@ class EvaluationPackageTests(ToolDBTestCase):
             finished.set()
 
         with (
-            patch.object(assessment, "_PACKAGE_MEDIA_TIMEOUT_SECONDS", 0.05),
+            patch.object(assessment, "_PACKAGE_REVIEWS_TIMEOUT_SECONDS", 0.05),
             self._media(),
             patch("gamelib_mcp.tools.assessment.get_review_quotes", hang),
         ):
@@ -2679,7 +2679,42 @@ class EvaluationPackageTests(ToolDBTestCase):
         never.set()
         await asyncio.wait_for(finished.wait(), DEADLOCK_TIMEOUT)
         await asyncio.sleep(0)
-        self.assertEqual(assessment._REVIEW_FETCHES, set())
+        self.assertEqual(assessment._REVIEW_FETCHES, {})
+
+    async def test_a_repeat_evaluation_joins_the_fetch_already_running(self):
+        # Re-recording a game whose review fetch is still in flight must not
+        # queue a second set of Steam requests for the same appid.
+        game_id = await make_steam_game("Reviews Slow", 367520)
+        release = asyncio.Event()
+        calls = []
+
+        async def slow(appid):
+            calls.append(appid)
+            await release.wait()
+            return _REVIEWS_PAYLOAD
+
+        with (
+            patch.object(assessment, "_PACKAGE_REVIEWS_TIMEOUT_SECONDS", 0.05),
+            self._media(),
+            patch("gamelib_mcp.tools.assessment.get_review_quotes", slow),
+        ):
+            for _ in range(2):
+                result = await asyncio.wait_for(
+                    record_assessment(game_id=game_id, verdict="skip"),
+                    DEADLOCK_TIMEOUT,
+                )
+                self.assertIn("reviews: fetch failed", result["package"]["errors"])
+            self.assertEqual(calls, [367520])
+            release.set()
+            await asyncio.wait_for(
+                asyncio.gather(*assessment._REVIEW_FETCHES.values()), DEADLOCK_TIMEOUT
+            )
+            await asyncio.sleep(0)
+            self.assertEqual(assessment._REVIEW_FETCHES, {})
+            # Finished: the next evaluation starts a fresh fetch and gets it.
+            result = await record_assessment(game_id=game_id, verdict="skip")
+        self.assertEqual(result["package"]["player_reviews"], _REVIEWS_PAYLOAD)
+        self.assertEqual(calls, [367520, 367520])
 
     async def test_a_media_failure_does_not_cost_the_reviews(self):
         game_id = await make_steam_game("Media Down", 367520)

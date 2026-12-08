@@ -1775,7 +1775,7 @@ async def void_assessment(assessment_id: int) -> dict[str, Any]:
 #
 # Everything below decorates a verdict that is ALREADY committed. It runs after
 # the write, never before, and is bounded twice over: an inner budget on each
-# network step (media, and the Steam player reviews beside it, concurrently) so
+# network step (media, then the Steam player reviews on what it left) so
 # a hanging provider costs the trailer or the quotes rather than the whole
 # block, and an outer wait_for so nothing here can hold the tool open.
 # Any failure degrades to `errors` — recording a verdict must never fail
@@ -1783,6 +1783,11 @@ async def void_assessment(assessment_id: int) -> dict[str, Any]:
 
 PACKAGE_TIMEOUT_SECONDS = 10
 _PACKAGE_MEDIA_TIMEOUT_SECONDS = 8
+# The player reviews run AFTER the media step, on whatever that step left of
+# its budget (never less than the floor, so a cached answer is still read
+# after a slow media fetch; 8 + 1 stays inside PACKAGE_TIMEOUT_SECONDS).
+_PACKAGE_REVIEWS_TIMEOUT_SECONDS = 8
+_PACKAGE_REVIEWS_FLOOR_SECONDS = 1
 PACKAGE_PAST_CAP = 5
 # The similar-in-library block (its caps, its scoring, its query) lives with
 # the row it builds (tools/game_media.py): the same row renders on the detail
@@ -1975,17 +1980,40 @@ async def _package_comparisons(presentation: dict[str, Any]) -> list[dict[str, A
     return items
 
 
-# Review fetches that outlived their package budget, held so the loop keeps a
-# strong reference until each one finishes and writes its cache entry.
-_REVIEW_FETCHES: set[asyncio.Future[Any]] = set()
+# In-flight review fetches by appid. A fetch that outlives its package budget
+# keeps running (it is shielded) so its answer reaches the cache; the entry
+# holds the strong reference the loop needs, and lets a repeat evaluation of
+# the same game join the fetch already running instead of queueing another
+# two-to-four requests on the Steam gate.
+_REVIEW_FETCHES: dict[int, asyncio.Future[Any]] = {}
 
 
-def _review_fetch_done(fetch: asyncio.Future[Any]) -> None:
-    _REVIEW_FETCHES.discard(fetch)
-    # Consume the outcome: a failure after the budget was already reported as
-    # "reviews: fetch failed" and must not surface as an unretrieved exception.
-    if not fetch.cancelled() and fetch.exception() is not None:
-        logger.warning("Late player-reviews fetch failed: %s", fetch.exception())
+def _review_fetch(appid: int) -> asyncio.Future[Any]:
+    running = _REVIEW_FETCHES.get(appid)
+    if (
+        running is not None
+        and not running.done()
+        and running.get_loop() is asyncio.get_running_loop()
+    ):
+        return running
+    fetch = asyncio.ensure_future(get_review_quotes(appid))
+    _REVIEW_FETCHES[appid] = fetch
+
+    def done(finished: asyncio.Future[Any]) -> None:
+        if _REVIEW_FETCHES.get(appid) is finished:
+            del _REVIEW_FETCHES[appid]
+        # Consume the outcome: a failure after the budget was already reported
+        # as "reviews: fetch failed" and must not surface as an unretrieved
+        # exception.
+        if not finished.cancelled() and finished.exception() is not None:
+            logger.warning(
+                "Late player-reviews fetch failed for appid %s: %s",
+                appid,
+                finished.exception(),
+            )
+
+    fetch.add_done_callback(done)
+    return fetch
 
 
 def _player_reviews_block(payload: Any) -> dict[str, Any] | None:
@@ -2076,7 +2104,7 @@ async def _build_package(
             errors.append("media: fetch failed")
             return None
 
-    async def fetch_reviews() -> dict[str, Any] | None:
+    async def fetch_reviews(budget: float) -> dict[str, Any] | None:
         # Steam's most helpful player reviews, quoted verbatim on the card.
         # Steam-only, so no appid means no block and nothing to report.
         if not media_appid:
@@ -2085,12 +2113,9 @@ async def _build_package(
         # outlast this budget. Cancelling it would discard the answer every
         # time, so the card would never get quotes for that game; left to
         # finish, it lands in the cache and the next evaluation reads it.
-        fetch = asyncio.ensure_future(get_review_quotes(int(media_appid)))
-        _REVIEW_FETCHES.add(fetch)
-        fetch.add_done_callback(_review_fetch_done)
         try:
             payload = await asyncio.wait_for(
-                asyncio.shield(fetch), timeout=_PACKAGE_MEDIA_TIMEOUT_SECONDS
+                asyncio.shield(_review_fetch(int(media_appid))), timeout=budget
             )
         except Exception:
             logger.warning("Package reviews fetch failed for game %s", game_id, exc_info=True)
@@ -2100,10 +2125,21 @@ async def _build_package(
             return None
         return _player_reviews_block(payload)
 
-    # Concurrent: both sit under the same per-step budget, so the reviews
-    # share the media fetch's wall-clock instead of adding to it, and each
-    # has its own try/except — one failing never costs the other.
-    media_payload, player_reviews = await asyncio.gather(fetch_media(), fetch_reviews())
+    # Media first, reviews second, each with its own try/except so one failing
+    # never costs the other. NOT concurrent: both go through the one Steam
+    # request gate (one in flight, paced), and the review requests queued
+    # ahead of appdetails would spend the media budget waiting — costing the
+    # trailer, which a card needs more than the quotes.
+    loop = asyncio.get_running_loop()
+    media_started = loop.time()
+    media_payload = await fetch_media()
+    media_left = _PACKAGE_MEDIA_TIMEOUT_SECONDS - (loop.time() - media_started)
+    player_reviews = await fetch_reviews(
+        min(
+            _PACKAGE_REVIEWS_TIMEOUT_SECONDS,
+            max(media_left, _PACKAGE_REVIEWS_FLOOR_SECONDS),
+        )
+    )
 
     # The media and pedigree blocks are the neutral game representation
     # get_game_detail(media=True) also serves — shaped in tools/game_media.py so
