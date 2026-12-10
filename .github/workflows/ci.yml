@@ -71,3 +71,20 @@ jobs:
 
       - name: Run tests
         run: uv run python -m pytest -q
+
+  image:
+    # The deploy builds this image on the host; nothing before that step used
+    # to. A base-image bump that cannot install the locked dependencies (no
+    # wheel for the new interpreter, no compiler in the slim image) passed
+    # every check and failed only in production. Build it here, never push it.
+    name: Docker image builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the production image
+        run: docker build --pull -t gamelib-mcp:ci .
+
+      - name: Import the app inside the image
+        run: docker run --rm -e MCP_AUTH_MODE=disabled gamelib-mcp:ci python -c "import gamelib_mcp.main"
