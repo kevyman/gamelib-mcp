@@ -39,6 +39,11 @@ from ..data.db import (
     upsert_game,
 )
 from ..data.media import get_game_media
+from ..data.steam_review_quotes import (
+    REVIEW_QUOTES_FETCH_FAILED,
+    REVIEW_QUOTES_PER_SIDE,
+    get_review_quotes,
+)
 from ..data.tag_synonyms import canonical_tag
 from ..data.title_normalization import normalize_search_text
 from ..utils import _parse_json
@@ -1769,14 +1774,20 @@ async def void_assessment(assessment_id: int) -> dict[str, Any]:
 # ── The evaluation package (card payload) ────────────────────────────────────
 #
 # Everything below decorates a verdict that is ALREADY committed. It runs after
-# the write, never before, and is bounded twice over: an inner budget on the one
-# network step (media) so a hanging provider costs the trailer rather than the
-# whole block, and an outer wait_for so nothing here can hold the tool open.
+# the write, never before, and is bounded twice over: an inner budget on each
+# network step (media, then the Steam player reviews on what it left) so
+# a hanging provider costs the trailer or the quotes rather than the whole
+# block, and an outer wait_for so nothing here can hold the tool open.
 # Any failure degrades to `errors` — recording a verdict must never fail
 # because a screenshot didn't load.
 
 PACKAGE_TIMEOUT_SECONDS = 10
 _PACKAGE_MEDIA_TIMEOUT_SECONDS = 8
+# The player reviews run AFTER the media step, on whatever that step left of
+# its budget (never less than the floor, so a cached answer is still read
+# after a slow media fetch; 8 + 1 stays inside PACKAGE_TIMEOUT_SECONDS).
+_PACKAGE_REVIEWS_TIMEOUT_SECONDS = 8
+_PACKAGE_REVIEWS_FLOOR_SECONDS = 1
 PACKAGE_PAST_CAP = 5
 # The similar-in-library block (its caps, its scoring, its query) lives with
 # the row it builds (tools/game_media.py): the same row renders on the detail
@@ -1969,6 +1980,63 @@ async def _package_comparisons(presentation: dict[str, Any]) -> list[dict[str, A
     return items
 
 
+# In-flight review fetches by appid. A fetch that outlives its package budget
+# keeps running (it is shielded) so its answer reaches the cache; the entry
+# holds the strong reference the loop needs, and lets a repeat evaluation of
+# the same game join the fetch already running instead of queueing another
+# two-to-four requests on the Steam gate.
+_REVIEW_FETCHES: dict[int, asyncio.Future[Any]] = {}
+
+
+def _review_fetch(appid: int) -> asyncio.Future[Any]:
+    running = _REVIEW_FETCHES.get(appid)
+    if (
+        running is not None
+        and not running.done()
+        and running.get_loop() is asyncio.get_running_loop()
+    ):
+        return running
+    fetch = asyncio.ensure_future(get_review_quotes(appid))
+    _REVIEW_FETCHES[appid] = fetch
+
+    def done(finished: asyncio.Future[Any]) -> None:
+        if _REVIEW_FETCHES.get(appid) is finished:
+            del _REVIEW_FETCHES[appid]
+        # Consume the outcome: a failure after the budget was already reported
+        # as "reviews: fetch failed" and must not surface as an unretrieved
+        # exception.
+        if not finished.cancelled() and finished.exception() is not None:
+            logger.warning(
+                "Late player-reviews fetch failed for appid %s: %s",
+                appid,
+                finished.exception(),
+            )
+
+    fetch.add_done_callback(done)
+    return fetch
+
+
+def _player_reviews_block(payload: Any) -> dict[str, Any] | None:
+    """The fetched quotes as the package block, each side re-capped.
+
+    The second gate on the per-side cap (the fetcher applies it first), like
+    the pedigree timeline: a cached or patched payload over the cap still
+    leaves this module bounded.
+    """
+    if not isinstance(payload, dict):
+        return None
+    positive = [q for q in payload.get("positive") or [] if isinstance(q, dict)]
+    negative = [q for q in payload.get("negative") or [] if isinstance(q, dict)]
+    if not positive and not negative:
+        return None
+    return {
+        "source": payload.get("source"),
+        "language": payload.get("language"),
+        "positive": positive[:REVIEW_QUOTES_PER_SIDE],
+        "negative": negative[:REVIEW_QUOTES_PER_SIDE],
+    }
+
+
 async def _build_package(
     *,
     game_id: int,
@@ -2011,26 +2079,67 @@ async def _build_package(
         recent_weekly_minutes = None
 
     media_appid = appid or values["steam_appid"] or (row["steam_appid"] if row else None)
-    media_payload: dict[str, Any] | None = None
-    try:
-        media_payload = await asyncio.wait_for(
-            get_game_media(
-                steam_appid=media_appid,
-                igdb_id=row["igdb_id"] if row else None,
-                name=row["name"] if row else None,
-            ),
-            timeout=_PACKAGE_MEDIA_TIMEOUT_SECONDS,
-        )
-        # get_game_media never raises for a provider failure — it reports one
-        # here instead, so an outage doesn't masquerade as a media-less game.
-        if media_payload:
-            errors.extend(
-                f"media: {source_error}"
-                for source_error in media_payload.get("errors") or []
+
+    async def fetch_media() -> dict[str, Any] | None:
+        try:
+            payload = await asyncio.wait_for(
+                get_game_media(
+                    steam_appid=media_appid,
+                    igdb_id=row["igdb_id"] if row else None,
+                    name=row["name"] if row else None,
+                ),
+                timeout=_PACKAGE_MEDIA_TIMEOUT_SECONDS,
             )
-    except Exception:
-        logger.warning("Package media fetch failed for game %s", game_id, exc_info=True)
-        errors.append("media: fetch failed")
+            # get_game_media never raises for a provider failure — it reports
+            # one here instead, so an outage doesn't masquerade as a media-less
+            # game.
+            if payload:
+                errors.extend(
+                    f"media: {source_error}"
+                    for source_error in payload.get("errors") or []
+                )
+            return payload
+        except Exception:
+            logger.warning("Package media fetch failed for game %s", game_id, exc_info=True)
+            errors.append("media: fetch failed")
+            return None
+
+    async def fetch_reviews(budget: float) -> dict[str, Any] | None:
+        # Steam's most helpful player reviews, quoted verbatim on the card.
+        # Steam-only, so no appid means no block and nothing to report.
+        if not media_appid:
+            return None
+        # Shielded: a cold fetch is up to four paced Steam requests and can
+        # outlast this budget. Cancelling it would discard the answer every
+        # time, so the card would never get quotes for that game; left to
+        # finish, it lands in the cache and the next evaluation reads it.
+        try:
+            payload = await asyncio.wait_for(
+                asyncio.shield(_review_fetch(int(media_appid))), timeout=budget
+            )
+        except Exception:
+            logger.warning("Package reviews fetch failed for game %s", game_id, exc_info=True)
+            payload = REVIEW_QUOTES_FETCH_FAILED
+        if payload is REVIEW_QUOTES_FETCH_FAILED:
+            errors.append("reviews: fetch failed")
+            return None
+        return _player_reviews_block(payload)
+
+    # Media first, reviews second, each with its own try/except so one failing
+    # never costs the other. NOT concurrent: both go through the one Steam
+    # request gate (one in flight, paced), and the review requests queued
+    # ahead of appdetails would spend the media budget waiting — costing the
+    # trailer, which a card needs more than the quotes.
+    loop = asyncio.get_running_loop()
+    media_started = loop.time()
+    media_payload = await fetch_media()
+    media_left = _PACKAGE_MEDIA_TIMEOUT_SECONDS - (loop.time() - media_started)
+    player_reviews = await fetch_reviews(
+        min(
+            _PACKAGE_REVIEWS_TIMEOUT_SECONDS,
+            max(media_left, _PACKAGE_REVIEWS_FLOOR_SECONDS),
+        )
+    )
 
     # The media and pedigree blocks are the neutral game representation
     # get_game_detail(media=True) also serves — shaped in tools/game_media.py so
@@ -2195,6 +2304,7 @@ async def _build_package(
         "media": media_context_block["media"],
         "similar": similar_block,
         "pedigree": media_context_block["pedigree"],
+        "player_reviews": player_reviews,
         "past": (
             {
                 "items": past_items,

@@ -446,9 +446,15 @@ class EvalCardLayoutTests(unittest.TestCase):
         wide = wide[:wide.index("\n  }\n")]
         self.assertIn("grid-template-columns: 340px minmax(0, 1fr);", wide)
         self.assertIn(".media-slot .thumb { flex-basis: calc((100% - 18px) / 4); }", wide)
-        # the reel is a sibling of the two-column block, so it spans both
+        # the player reviews and the reel are siblings of the two-column
+        # block, so they span both; the two quotes stand side by side
         card = self._function("evalCard", "noteCard")
-        self.assertIn("wrap.appendChild(top);\n\n    mediaSlot(wrap,", card)
+        top = card.index("wrap.appendChild(top);")
+        reviews = card.index("if (reviews) wrap.appendChild(reviews);")
+        reel = card.index("mediaSlot(wrap,")
+        self.assertLess(top, reviews)
+        self.assertLess(reviews, reel)
+        self.assertIn(".rev-pair:not(.rev-one) { grid-template-columns: repeat(2, minmax(0, 1fr));", wide)
 
     def test_the_breakdown_stays_out_of_the_inline_tier(self) -> None:
         # The evidence sections are one click away: none of them may be called
@@ -465,6 +471,7 @@ class EvalCardLayoutTests(unittest.TestCase):
             "anchorsNode(",
             "lineageNode(",
             "studioStrip(",
+            "reviewsBreakdown(",
             "pastNode(",
             "errorDetailNode(",
         )
@@ -1011,6 +1018,7 @@ var out = {
     mediaSteam: say("media: steam: fetch failed"),
     mediaBare: say("media: fetch failed"),
     package: say("package: assembly failed"),
+    reviews: say("reviews: fetch failed"),
     unknown: say("weird_block: boom"),
   },
 };
@@ -1080,6 +1088,7 @@ class ErrorLabelBehaviourTests(unittest.TestCase):
             "mediaSteam": "Couldn't load screenshots or the trailer from Steam.",
             "mediaBare": "Couldn't load screenshots or the trailer.",
             "package": "Some evaluation details couldn't load.",
+            "reviews": "Couldn't load player reviews from Steam.",
             "unknown": "Couldn't load weird block.",
         })
         for text in self.out["sentences"].values():
@@ -1523,6 +1532,255 @@ class StoryBlockCssTests(unittest.TestCase):
         for name, block in shared_blocks():
             with self.subTest(block=name):
                 self.assertIsNone(re.search(r"\bstory", block))
+
+
+# WHAT PLAYERS SAY, synthetic quotes: two per side, the fields the server
+# sends (data/steam_review_quotes.py), one with a non-Steam url that must
+# not become a link.
+def _quote(text, recommended, **extra):
+    item = {"recommended": recommended, "text": text, "truncated": False, "helpful_votes": None,
+            "hours_at_review": None, "created": None, "early_access": False, "free_copy": False,
+            "url": None}
+    item.update(extra)
+    return item
+
+
+_REVIEWS = {
+    "source": "steam",
+    "language": "english",
+    "positive": [
+        _quote("Tight combat and a story that earns its ending.", True, helpful_votes=1234,
+               hours_at_review=42.0, created="2026-03-14", early_access=True,
+               url="https://steamcommunity.com/profiles/76561198000000001/recommended/4235/"),
+        _quote("Second positive, only in the breakdown.", True, free_copy=True),
+    ],
+    "negative": [
+        _quote("Runs poorly and the last act drags.", False, helpful_votes=87, hours_at_review=3.5,
+               url="https://evil.example.test/phish"),
+        _quote("Second negative, only in the breakdown.", False),
+    ],
+}
+
+_REVIEWS_PROBE = r"""
+  (async function () {
+    function q(n, s) { return n.querySelector(s); }
+    function txt(n) { return n ? n.textContent : null; }
+    function withReviews(reviews, errors) {
+      var pkg = JSON.parse(JSON.stringify(PACKAGE));
+      pkg.package.player_reviews = reviews;
+      if (errors) pkg.package.errors = errors;
+      return pkg;
+    }
+    function quotes(scope) {
+      return scope.querySelectorAll(".rev").map(function (r) {
+        var text = q(r, ".rev-text");
+        return {
+          cls: r.className,
+          side: txt(q(r, ".rev-side")),
+          icon: q(r, ".rev-side").children.some(function (c) { return String(c.tagName).toLowerCase() === "svg"; }),
+          tag: text.tagName,
+          text: txt(text),
+          clamp: text.classList.contains("rev-clamp"),
+          meta: q(r, ".rev-meta") ? q(r, ".rev-meta").children.map(txt) : null,
+          link: q(r, "a.chip") ? [txt(q(r, "a.chip")), q(r, "a.chip").href,
+                                 q(r, "a.chip").hasAttribute("data-link")] : null,
+        };
+      });
+    }
+    var out = {};
+    answer("ui/initialize", { hostCapabilities: {}, hostContext: {} });
+    await tick();
+    render(withReviews(REVIEWS));
+    var card = q(root, ".eval");
+    var face = q(card, ".ev-revs");
+    out.wrap = card.children.map(function (c) { return c.className; });
+    out.ground = q(card, ".ev-flow").children.map(function (c) { return c.className; });
+    out.face = { tag: face.tagName, eyebrow: txt(q(face, ".section-title")),
+                 pair: q(face, ".rev-pair").className, quotes: quotes(face),
+                 attr: txt(q(face, ".rev-attr")) };
+    var link = q(face, "a.chip");
+    var ev = link.click();
+    await tick();
+    out.prevented = ev.defaultPrevented;
+    var opened = sent("ui/open-link");
+    out.opened = opened.length ? opened[opened.length - 1].params.url : null;
+    out.hasBd = card.classList.contains("has-bd");
+    out.openBefore = card.classList.contains("bd-open");
+    q(card, ".act-breakdown").click();
+    out.openAfter = card.classList.contains("bd-open");
+    var bd = q(card, ".disclosure-inner");
+    out.breakdown = bd.children.map(function (c) {
+      var t = q(c, ".section-title");
+      return t ? txt(t) : c.className;
+    });
+    var sec = bd.children.filter(function (c) {
+      var t = q(c, ".section-title");
+      return t && txt(t) === "Player reviews";
+    })[0];
+    out.bdQuotes = quotes(sec);
+    out.bdAttr = txt(q(sec, ".rev-attr"));
+    q(card, ".act-breakdown").click();
+    out.openClosed = card.classList.contains("bd-open");
+
+    render(withReviews({ source: "steam", language: "english", positive: [],
+                         negative: [REVIEWS.negative[0]] }));
+    var only = q(root, ".ev-revs");
+    out.onlyNegative = { pair: q(only, ".rev-pair").className, quotes: quotes(only) };
+
+    out.absent = [undefined, null, {}, { positive: [], negative: [] },
+                  { positive: [{ text: "" }], negative: [null] }].map(function (r) {
+      render(withReviews(r));
+      return q(root, ".ev-revs") ? "rendered" : null;
+    });
+
+    // Reviews alone are enough breakdown content for the action
+    var bare = { package: { game: { game_id: 1, name: "Only Reviews" }, verdict: "skip",
+                            player_reviews: REVIEWS, errors: [] } };
+    render(bare);
+    out.bareActions = q(root, ".actions") ? q(root, ".actions").children.map(txt) : null;
+    bare.package.player_reviews = { source: "steam", language: "english",
+                                    positive: [REVIEWS.positive[0]], negative: [REVIEWS.negative[0]] };
+    render(bare);
+    out.bareFaceOnly = [q(root, ".actions") ? "row" : null, q(root, ".ev-revs") ? "face" : null,
+                        q(root, ".eval").classList.contains("has-bd")];
+    bare.package.player_reviews = null;
+    render(bare);
+    out.bareNoReviews = q(root, ".actions") ? "row" : null;
+
+    render(withReviews(null, ["reviews: fetch failed"]));
+    out.failedNotice = q(root, ".notice") ? txt(q(root, ".notice")) : null;
+    render(withReviews(REVIEWS, ["reviews: fetch failed"]));
+    out.failedWithData = q(root, ".notice") ? txt(q(root, ".notice")) : null;
+    console.log(JSON.stringify(out));
+  })();
+"""
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class PlayerReviewsRenderTests(unittest.TestCase):
+    """WHAT PLAYERS SAY: Steam's most helpful quotes, words not colours."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from test_apps_shared import run_widget
+
+        probe = ("  var PACKAGE = " + json.dumps(_RENDER_PACKAGE) + ";\n  var REVIEWS = "
+                 + json.dumps(_REVIEWS) + ";\n" + _REVIEWS_PROBE)
+        cls.out = run_widget("eval-card", probe)
+
+    def test_the_section_sits_after_the_ground_and_before_the_reel(self) -> None:
+        # the ground itself is unchanged; the reviews are the next sibling
+        # after it (the reel would follow; this package carries no media)
+        self.assertEqual(self.out["ground"], [
+            "ev-sum", "traits ev-weak", "ev-pitch", "ev-abil", "flavor", "fs-breakdown",
+        ])
+        self.assertEqual(self.out["wrap"], [
+            "ev-top", "ev-revs", "ev-lib", "actions", "disclosure-body ev-bd",
+        ])
+
+    def test_the_face_shows_the_top_quote_of_each_side_in_words(self) -> None:
+        face = self.out["face"]
+        self.assertEqual((face["tag"], face["eyebrow"]), ("SECTION", "What players say"))
+        self.assertEqual(face["pair"], "rev-pair")
+        positive, negative = face["quotes"]
+        self.assertEqual((positive["side"], negative["side"]), ("Recommended", "Not recommended"))
+        self.assertTrue(positive["icon"] and negative["icon"])
+        self.assertEqual(positive["tag"], "BLOCKQUOTE")
+        self.assertEqual(positive["text"], "“Tight combat and a story that earns its ending.”")
+        self.assertTrue(positive["clamp"] and negative["clamp"])
+        self.assertEqual(face["attr"], "Most helpful Steam reviews, English")
+
+    def test_the_meta_line_is_built_from_what_is_present(self) -> None:
+        positive, negative = self.out["face"]["quotes"]
+        self.assertEqual(positive["meta"], ["1.2k found helpful", "42h played at review",
+                                            "14 Mar 2026", "Early access"])
+        self.assertEqual(negative["meta"], ["87 found helpful", "3.5h played at review"])
+        free, bare = self.out["bdQuotes"][1], self.out["bdQuotes"][3]
+        self.assertEqual(free["meta"], ["Free copy"])
+        self.assertIsNone(bare["meta"])
+
+    def test_only_a_steam_community_url_becomes_a_link_opened_through_the_host(self) -> None:
+        positive, negative = self.out["face"]["quotes"]
+        self.assertEqual(positive["link"], [
+            "Read on Steam", "https://steamcommunity.com/profiles/76561198000000001/recommended/4235/", True,
+        ])
+        self.assertIsNone(negative["link"])
+        self.assertTrue(self.out["prevented"])
+        self.assertEqual(self.out["opened"],
+                         "https://steamcommunity.com/profiles/76561198000000001/recommended/4235/")
+
+    def test_the_breakdown_lists_every_quote_unclamped(self) -> None:
+        self.assertEqual(self.out["breakdown"], [
+            "ev-pair", "Grounded in your history", "Lineage", "From the studio", "Player reviews",
+            "Past verdicts",
+        ])
+        sides = [q["side"] for q in self.out["bdQuotes"]]
+        self.assertEqual(sides, ["Recommended", "Recommended", "Not recommended", "Not recommended"])
+        self.assertFalse(any(q["clamp"] for q in self.out["bdQuotes"]))
+        self.assertEqual(self.out["bdAttr"], "Most helpful Steam reviews, English")
+
+    def test_one_side_alone_renders_alone(self) -> None:
+        only = self.out["onlyNegative"]
+        self.assertEqual(only["pair"], "rev-pair rev-one")
+        self.assertEqual([q["side"] for q in only["quotes"]], ["Not recommended"])
+
+    def test_nothing_quotable_renders_nothing(self) -> None:
+        self.assertEqual(self.out["absent"], [None] * 5)
+
+    def test_reviews_count_as_breakdown_content_only_beyond_the_face(self) -> None:
+        # two per side: the breakdown adds the second of each
+        self.assertEqual(self.out["bareActions"], ["Full breakdown▾"])
+        # one per side: the face already shows everything — no button from
+        # the reviews alone, and nothing for the fullscreen rule to hide
+        self.assertEqual(self.out["bareFaceOnly"], [None, "face", False])
+        self.assertIsNone(self.out["bareNoReviews"])
+
+    def test_the_face_steps_aside_while_the_breakdown_shows(self) -> None:
+        # the in-place disclosure toggles .bd-open on the card, both ways
+        self.assertTrue(self.out["hasBd"])
+        self.assertEqual([self.out["openBefore"], self.out["openAfter"], self.out["openClosed"]],
+                         [False, True, False])
+
+    def test_a_failed_fetch_is_one_plain_sentence_and_silent_beside_data(self) -> None:
+        self.assertEqual(self.out["failedNotice"], "Couldn't load player reviews from Steam.")
+        self.assertIsNone(self.out["failedWithData"])
+
+
+class PlayerReviewsCssTests(unittest.TestCase):
+    def test_no_tier_colour_on_the_quotes(self) -> None:
+        # Binder rule: tier colour on border/ribbon/pips/badge only. The
+        # side is a word beside a neutral icon — never green or red.
+        css = widget_css(apps_eval.EVAL_CARD_HTML)
+        rules = re.findall(r"(\.(?:rev|ev-revs)[^{]*)\{([^}]*)\}", css)
+        self.assertTrue(rules)
+        for selector, body in rules:
+            with self.subTest(selector=selector.strip()):
+                self.assertNotRegex(body, r"--gl-(?:good|bad|ok|tier|ribbon|rarity)")
+
+    def test_the_face_hides_in_fullscreen_and_under_an_open_breakdown(self) -> None:
+        css = widget_css(apps_eval.EVAL_CARD_HTML)
+        self.assertIn('html[data-display-mode="fullscreen"] .ev-pkg.has-bd .ev-revs,\n'
+                      "  .ev-pkg.bd-open .ev-revs { display: none; }", css)
+        html = apps_eval.EVAL_CARD_HTML
+        # the breakdown's own section keeps the attribution line
+        start = html.index("function reviewsBreakdown(")
+        self.assertIn("reviewsAttribution(block)", html[start:html.index("\n  }\n", start)])
+        # a refused fullscreen reopens through d.setOpen: wrapped to sync too
+        actions = html[html.index("function actionsNode("):html.index("function syncDisplayMode(")]
+        self.assertIn('d.button.addEventListener("click", syncOpen);', actions)
+        self.assertIn("d.setOpen = function (open) { setOpen(open); syncOpen(); };", actions)
+
+    def test_the_face_clamps_to_five_lines_at_the_type_scale(self) -> None:
+        css = widget_css(apps_eval.EVAL_CARD_HTML)
+        self.assertIn("-webkit-line-clamp: 5;", css_rule(css, ".rev-clamp"))
+        self.assertIn("font-size: var(--gl-body);", css_rule(css, ".rev-text"))
+        self.assertIn("font-size: var(--gl-cap);", css_rule(css, ".rev-meta"))
+
+    def test_quotes_stay_local_to_the_eval_card(self) -> None:
+        for name, block in shared_blocks():
+            with self.subTest(block=name):
+                self.assertNotIn("player_reviews", block)
+                self.assertNotIn("rev-", block)
 
 
 class SharedBlockTests(unittest.TestCase):

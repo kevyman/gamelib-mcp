@@ -6,11 +6,13 @@ change in ranking), because it is the kind of rule that decays into a comment
 otherwise.
 """
 
+import asyncio
 import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from conftest import (
+    DEADLOCK_TIMEOUT,
     ToolDBTestCase,
     add_platform,
     add_rating,
@@ -22,7 +24,8 @@ from fastmcp.exceptions import ToolError
 
 from gamelib_mcp import main
 from gamelib_mcp.data import db as db_module
-from gamelib_mcp.tools import admin, deals, detail, detectors, platforms
+from gamelib_mcp.data.steam_review_quotes import REVIEW_QUOTES_FETCH_FAILED
+from gamelib_mcp.tools import admin, assessment, deals, detail, detectors, platforms
 from gamelib_mcp.tools.assessment import (
     _ordinal_near_miss,
     _sequel_near_miss,
@@ -39,13 +42,20 @@ from gamelib_mcp.tools.common import cover_url
 _MEDIA_PATCH = patch(
     "gamelib_mcp.tools.assessment.get_game_media", AsyncMock(return_value=None)
 )
+# The package's other network step (Steam's player reviews, fetched beside the
+# media for any game with a Steam appid), neutralized the same way.
+_REVIEWS_PATCH = patch(
+    "gamelib_mcp.tools.assessment.get_review_quotes", AsyncMock(return_value=None)
+)
 
 
 def setUpModule():
     _MEDIA_PATCH.start()
+    _REVIEWS_PATCH.start()
 
 
 def tearDownModule():
+    _REVIEWS_PATCH.stop()
     _MEDIA_PATCH.stop()
 
 
@@ -2084,8 +2094,31 @@ _PACKAGE_KEYS = {
     "media",
     "similar",
     "pedigree",
+    "player_reviews",
     "past",
     "errors",
+}
+
+
+def _quote(recommended: bool, n: int) -> dict:
+    return {
+        "recommended": recommended,
+        "text": f"Quote {n}",
+        "truncated": False,
+        "helpful_votes": 10 * n,
+        "hours_at_review": 1.5,
+        "created": "2026-01-02",
+        "early_access": False,
+        "free_copy": False,
+        "url": None,
+    }
+
+
+_REVIEWS_PAYLOAD = {
+    "source": "steam",
+    "language": "english",
+    "positive": [_quote(True, 1), _quote(True, 2)],
+    "negative": [_quote(False, 3)],
 }
 
 
@@ -2180,6 +2213,8 @@ class EvaluationPackageTests(ToolDBTestCase):
         self.assertEqual(package["time"]["recent_weekly_minutes"], 0)
         self.assertIsNone(package["similar"])
         self.assertIsNone(package["past"])
+        # The module-wide reviews patch answers "nothing quotable".
+        self.assertIsNone(package["player_reviews"])
 
         # Anchors resolve by game_id; a name-only citation passes through.
         resolved, name_only = package["anchors"]
@@ -2556,6 +2591,142 @@ class EvaluationPackageTests(ToolDBTestCase):
         self.assertIn("media: fetch failed", package["errors"])
         self.assertIsNone(package["media"])
         self.assertEqual(package["summary"], "still recorded")
+
+    def _reviews(self, payload=_REVIEWS_PAYLOAD, **kwargs):
+        return patch(
+            "gamelib_mcp.tools.assessment.get_review_quotes",
+            AsyncMock(return_value=payload, **kwargs),
+        )
+
+    async def test_player_reviews_ride_in_the_package_for_a_steam_game(self):
+        game_id = await make_steam_game("Quoted Game", 367520)
+        with self._media(), self._reviews() as fetch:
+            result = await record_assessment(game_id=game_id, verdict="buy_now")
+        package = result["package"]
+        self.assertEqual(package["player_reviews"], _REVIEWS_PAYLOAD)
+        fetch.assert_awaited_once_with(367520)
+        self.assertFalse(any(e.startswith("reviews:") for e in package["errors"]))
+        # Decoration only: nothing about the quotes lands on the stored row.
+        (row,) = await _assessment_rows(game_id)
+        self.assertNotIn("Quote 1", json.dumps(row))
+
+    async def test_the_appid_a_candidate_was_recorded_with_fetches_its_reviews(self):
+        with self._media(), self._reviews() as fetch:
+            result = await record_assessment(
+                name="Brand New Candidate", appid=4242, verdict="wishlist_for_sale"
+            )
+        fetch.assert_awaited_once_with(4242)
+        self.assertIsNotNone(result["package"]["player_reviews"])
+
+    async def test_no_appid_means_no_reviews_and_no_error(self):
+        game_id = await seed_game("No Appid Anywhere")
+        with self._media(), self._reviews() as fetch:
+            result = await record_assessment(game_id=game_id, verdict="skip")
+        fetch.assert_not_awaited()
+        package = result["package"]
+        self.assertIsNone(package["player_reviews"])
+        self.assertFalse(any(e.startswith("reviews:") for e in package["errors"]))
+
+    async def test_the_lists_are_recapped_per_side(self):
+        game_id = await make_steam_game("Over Cap", 367520)
+        over = {**_REVIEWS_PAYLOAD,
+                "positive": [_quote(True, i) for i in range(5)],
+                "negative": [_quote(False, i) for i in range(4)]}
+        with self._media(), self._reviews(over):
+            result = await record_assessment(game_id=game_id, verdict="buy_now")
+        block = result["package"]["player_reviews"]
+        self.assertEqual([q["text"] for q in block["positive"]], ["Quote 0", "Quote 1"])
+        self.assertEqual(len(block["negative"]), 2)
+
+    async def test_a_reviews_failure_costs_only_the_reviews(self):
+        game_id = await make_steam_game("Reviews Down", 367520)
+        for outcome in ({"side_effect": RuntimeError("steam down")},
+                        {"payload": REVIEW_QUOTES_FETCH_FAILED}):
+            with self.subTest(outcome=outcome):
+                with self._media(), self._reviews(**outcome):
+                    result = await record_assessment(game_id=game_id, verdict="skip")
+                package = result["package"]
+                self.assertIsNone(package["player_reviews"])
+                self.assertIn("reviews: fetch failed", package["errors"])
+                self.assertEqual(package["media"], _MEDIA_PAYLOAD["media"])
+
+    async def test_a_hung_reviews_fetch_times_out_beside_the_media(self):
+        # An event nothing ever sets: only the per-step budget ends the fetch.
+        game_id = await make_steam_game("Reviews Hang", 367520)
+        never = asyncio.Event()
+
+        finished = asyncio.Event()
+
+        async def hang(appid):
+            await never.wait()
+            finished.set()
+
+        with (
+            patch.object(assessment, "_PACKAGE_REVIEWS_TIMEOUT_SECONDS", 0.05),
+            self._media(),
+            patch("gamelib_mcp.tools.assessment.get_review_quotes", hang),
+        ):
+            result = await asyncio.wait_for(
+                record_assessment(game_id=game_id, verdict="skip"), DEADLOCK_TIMEOUT
+            )
+        package = result["package"]
+        self.assertIn("reviews: fetch failed", package["errors"])
+        self.assertIsNone(package["player_reviews"])
+        self.assertEqual(package["media"], _MEDIA_PAYLOAD["media"])
+        # The budget ended the WAIT, not the fetch: it is still running, so
+        # once Steam answers it can cache the quotes for the next evaluation.
+        self.assertEqual(len(assessment._REVIEW_FETCHES), 1)
+        never.set()
+        await asyncio.wait_for(finished.wait(), DEADLOCK_TIMEOUT)
+        await asyncio.sleep(0)
+        self.assertEqual(assessment._REVIEW_FETCHES, {})
+
+    async def test_a_repeat_evaluation_joins_the_fetch_already_running(self):
+        # Re-recording a game whose review fetch is still in flight must not
+        # queue a second set of Steam requests for the same appid.
+        game_id = await make_steam_game("Reviews Slow", 367520)
+        release = asyncio.Event()
+        calls = []
+
+        async def slow(appid):
+            calls.append(appid)
+            await release.wait()
+            return _REVIEWS_PAYLOAD
+
+        with (
+            patch.object(assessment, "_PACKAGE_REVIEWS_TIMEOUT_SECONDS", 0.05),
+            self._media(),
+            patch("gamelib_mcp.tools.assessment.get_review_quotes", slow),
+        ):
+            for _ in range(2):
+                result = await asyncio.wait_for(
+                    record_assessment(game_id=game_id, verdict="skip"),
+                    DEADLOCK_TIMEOUT,
+                )
+                self.assertIn("reviews: fetch failed", result["package"]["errors"])
+            self.assertEqual(calls, [367520])
+            release.set()
+            await asyncio.wait_for(
+                asyncio.gather(*assessment._REVIEW_FETCHES.values()), DEADLOCK_TIMEOUT
+            )
+            await asyncio.sleep(0)
+            self.assertEqual(assessment._REVIEW_FETCHES, {})
+            # Finished: the next evaluation starts a fresh fetch and gets it.
+            result = await record_assessment(game_id=game_id, verdict="skip")
+        self.assertEqual(result["package"]["player_reviews"], _REVIEWS_PAYLOAD)
+        self.assertEqual(calls, [367520, 367520])
+
+    async def test_a_media_failure_does_not_cost_the_reviews(self):
+        game_id = await make_steam_game("Media Down", 367520)
+        with (
+            self._media(side_effect=RuntimeError("provider down")),
+            self._reviews(),
+        ):
+            result = await record_assessment(game_id=game_id, verdict="skip")
+        package = result["package"]
+        self.assertIn("media: fetch failed", package["errors"])
+        self.assertIsNone(package["media"])
+        self.assertEqual(package["player_reviews"], _REVIEWS_PAYLOAD)
 
     async def test_a_broken_package_never_fails_the_recording(self):
         game_id = await seed_game("Assembly Outage")

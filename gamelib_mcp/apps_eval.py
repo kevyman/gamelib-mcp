@@ -13,7 +13,9 @@ id), the stat block is the call — pace, price seen, target, length, paid, fit
 pips — and the straddling ribbon states the verdict in words with its one
 mono note ("wait for ~€40"). Under it, on the ground, in reading order: the
 candidate / ownership line, the summary, the WEAKNESS traits, the pitch, the
-why-care abilities, the craft note as flavor text, the media reel (one stage
+why-care abilities, the craft note as flavor text, WHAT PLAYERS SAY (Steam's
+most helpful positive and negative review, quoted verbatim from
+``package.player_reviews``), the media reel (one stage
 plus one thumb strip, trailer first, screenshots opening an edge-to-edge
 carousel), the IN YOUR LIBRARY strip, one action row ("Full breakdown", plus
 "Store page" when the package carries a Steam app id), the provenance line
@@ -21,7 +23,8 @@ and a single notice naming what failed to load. From 560px the frame stands
 left of the ground and the reel spans both columns below.
 
 The FULL BREAKDOWN — for-you-if / not-for-you-if, the anchors it rests on,
-lineage, the studio, past verdicts and the failure detail — opens fullscreen
+lineage, the studio, every player review, past verdicts and the failure
+detail — opens fullscreen
 where the host offers it (the card stays left, the breakdown joins the right
 column, the host's close button is the way back) and as an in-place
 disclosure where it doesn't. Clients that don't speak the Apps extension
@@ -209,6 +212,72 @@ EVAL_CARD_HTML = (
   .story-src .story-n { font-family: var(--gl-mono); color: var(--gl-muted); }
   .story-src .story-dom { color: var(--gl-text-2); overflow-wrap: anywhere; }
   .story-src .story-kind { white-space: nowrap; color: var(--gl-muted); }
+  /* WHAT PLAYERS SAY: Steam's most helpful reviews, quoted verbatim. The
+     side is a word beside a neutral spark / shield — tier colour belongs to
+     the frame, so nothing here is green or red. The face clamps each quote
+     to five lines; the breakdown's "Player reviews" list does not. */
+  .ev-revs { min-width: 0; }
+  .ev-revs > .section-title { margin-bottom: 8px; }
+  .rev-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .rev-list { display: flex; flex-direction: column; gap: 16px; }
+  .rev {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    padding-top: 10px;
+    border-top: 1px solid var(--gl-border);
+  }
+  .rev-side {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--gl-cap);
+    line-height: var(--gl-cap-lh);
+    font-weight: var(--gl-strong);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--gl-text-2);
+  }
+  .rev-side > svg {
+    width: 16px;
+    height: 16px;
+    flex: none;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linejoin: round;
+  }
+  .rev-text {
+    margin: 0;
+    font-family: var(--gl-serif);
+    font-size: var(--gl-body);
+    line-height: 1.5;
+    color: var(--gl-text);
+    overflow-wrap: break-word;
+  }
+  .rev-clamp {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 5;
+    line-clamp: 5;
+    overflow: hidden;
+  }
+  .rev-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    font-size: var(--gl-cap);
+    line-height: var(--gl-cap-lh);
+    color: var(--gl-muted);
+  }
+  .rev-link { margin-top: 2px; }
+  /* The breakdown lists every quote, the face's included: while it is on
+     screen (fullscreen, or the in-place disclosure open) the face block
+     steps aside so no quote reads twice. */
+  html[data-display-mode="fullscreen"] .ev-pkg.has-bd .ev-revs,
+  .ev-pkg.bd-open .ev-revs { display: none; }
+  .rev-attr { margin-top: 10px; font-size: var(--gl-cap); line-height: var(--gl-cap-lh); color: var(--gl-muted); }
   .ev-prov {
     display: flex;
     flex-wrap: wrap;
@@ -389,6 +458,7 @@ EVAL_CARD_HTML = (
     html:not([data-display-mode="fullscreen"]) .ev-pkg .ev-cardwrap { grid-column: 1; grid-row: 1 / 4; }
     html:not([data-display-mode="fullscreen"]) .ev-pkg .ev-cand { grid-column: 2; grid-row: 1; margin: 4px 0 10px; }
     html:not([data-display-mode="fullscreen"]) .ev-pkg .ev-flow { grid-column: 2; grid-row: 2; margin-top: 0; }
+    .rev-pair:not(.rev-one) { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; }
     .media-slot .thumb { flex-basis: calc((100% - 18px) / 4); }
   }
   @media (max-width: 479px) {
@@ -819,6 +889,95 @@ EVAL_CARD_HTML = (
     if (pres.craft_note) flow.appendChild(flavorNode(pres.craft_note));
   }
 
+  /* ---------- 2b. what players say: Steam's most helpful reviews ---------- */
+  /* package.player_reviews is server-fetched and verbatim — never the
+     model's words. The face shows the top positive and the top negative
+     (whichever exist), side by side from 560px; the breakdown lists them
+     all. Every string reaches the page through textContent. */
+  var REVIEW_URL_PREFIX = "https://steamcommunity.com/";
+  function reviewSides(block) {
+    var b = block && typeof block === "object" ? block : {};
+    function quotable(r) { return r && typeof r.text === "string" && r.text.length > 0; }
+    return { positive: list(b.positive).filter(quotable), negative: list(b.negative).filter(quotable) };
+  }
+  function reviewCount(block) {
+    var sides = reviewSides(block);
+    return sides.positive.length + sides.negative.length;
+  }
+  /* The face shows the top quote of each side; the breakdown adds only
+     what is beyond that. */
+  function reviewsBeyondFace(block) {
+    var sides = reviewSides(block);
+    return Math.max(0, sides.positive.length - 1) + Math.max(0, sides.negative.length - 1);
+  }
+  /* One muted line from what the review carries: "1.2k found helpful",
+     "42h played at review", the day, then the Early access / Free copy
+     flags. */
+  function reviewMeta(r) {
+    var parts = [];
+    var votes = num(r.helpful_votes);
+    if (votes != null && votes > 0) parts.push(compactCount(votes) + " found helpful");
+    var hours = num(r.hours_at_review);
+    if (hours != null && hours >= 0) parts.push(hoursLabel(hours) + " played at review");
+    var when = dayMonthYear(r.created);
+    if (when) parts.push(when);
+    if (r.early_access === true) parts.push("Early access");
+    if (r.free_copy === true) parts.push("Free copy");
+    if (!parts.length) return null;
+    var line = el("div", "rev-meta");
+    parts.forEach(function (p) { line.appendChild(el("span", null, p)); });
+    return line;
+  }
+  /* "Read on Steam": a link chip opening through the host, like the story's
+     source chips — only for the Steam community URL the server built. */
+  function reviewLink(url) {
+    var row = el("div", "chips rev-link");
+    var link = el("a", "chip", "Read on Steam");
+    link.href = url;
+    link.setAttribute("data-link", "");
+    link.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openLink(url);
+    });
+    row.appendChild(link);
+    return row;
+  }
+  /* One quote: the side in words (WCAG 1.4.1) beside the neutral spark or
+     shield, the excerpt in curly quotes, the meta line, the link. */
+  function reviewNode(r, recommended, clamp) {
+    var box = el("div", "rev " + (recommended ? "rev-pos" : "rev-neg"));
+    var side = el("div", "rev-side");
+    var icon = iconNode("0 0 20 20", [["path", { d: TRAIT_ICONS[recommended ? "plus" : "minus"] }]]);
+    if (icon) side.appendChild(icon);
+    side.appendChild(el("span", null, recommended ? "Recommended" : "Not recommended"));
+    box.appendChild(side);
+    box.appendChild(el("blockquote", "rev-text" + (clamp ? " rev-clamp" : ""),
+      "\u201c" + String(r.text) + "\u201d"));
+    var meta = reviewMeta(r);
+    if (meta) box.appendChild(meta);
+    var url = typeof r.url === "string" ? r.url : "";
+    if (url.indexOf(REVIEW_URL_PREFIX) === 0) box.appendChild(reviewLink(url));
+    return box;
+  }
+  function reviewsAttribution(block) {
+    var lang = block && typeof block.language === "string" && block.language ? block.language : "english";
+    return el("div", "rev-attr", "Most helpful Steam reviews, " + capFirst(lang));
+  }
+  function reviewsNode(block) {
+    var sides = reviewSides(block);
+    var picks = [];
+    if (sides.positive.length) picks.push(reviewNode(sides.positive[0], true, true));
+    if (sides.negative.length) picks.push(reviewNode(sides.negative[0], false, true));
+    if (!picks.length) return null;
+    var box = eyebrowBlock("ev-revs", "What players say");
+    var pair = el("div", "rev-pair" + (picks.length === 1 ? " rev-one" : ""));
+    picks.forEach(function (node) { pair.appendChild(node); });
+    box.appendChild(pair);
+    box.appendChild(reviewsAttribution(block));
+    return box;
+  }
+
   /* ---------- 3. media (one viewer + one thumb strip) ---------- */
   /* The shared mediaNode builds the reel; the slot lets the card size the
      thumbs (3-up, 4-up from 560px) without touching shared code. */
@@ -886,6 +1045,7 @@ EVAL_CARD_HTML = (
     igdb: ["studio", "IGDB", "Couldn't load the studio from IGDB."],
     steam: ["store data", "Steam", "Couldn't load store data from Steam."],
     hltb: ["time to beat", "HowLongToBeat", "Couldn't load time to beat from HowLongToBeat."],
+    reviews: ["player reviews", "Steam", "Couldn't load player reviews from Steam."],
     package: ["evaluation details", null, "Some evaluation details couldn't load."],
   };
   var ERROR_REASONS = [
@@ -927,6 +1087,10 @@ EVAL_CARD_HTML = (
     var media = pkg.media || {};
     var ped = pkg.pedigree;
     if (key === "hltb") return num(time.hltb_main_hours) != null || num(time.hltb_extra_hours) != null;
+    if (key === "reviews") {
+      var revs = pkg.player_reviews || {};
+      return list(revs.positive).length > 0 || list(revs.negative).length > 0;
+    }
     if (key === "igdb" || key === "studio" || key === "pedigree") {
       return hasStudio(ped);
     }
@@ -1086,6 +1250,19 @@ EVAL_CARD_HTML = (
     }
   }
 
+  /* Player reviews: every returned quote, positives then negatives,
+     unclamped. */
+  function reviewsBreakdown(parent, block) {
+    var sides = reviewSides(block);
+    if (!sides.positive.length && !sides.negative.length) return;
+    var box = eyebrowSection(parent, "Player reviews");
+    var all = el("div", "rev-list");
+    sides.positive.forEach(function (r) { all.appendChild(reviewNode(r, true, false)); });
+    sides.negative.forEach(function (r) { all.appendChild(reviewNode(r, false, false)); });
+    box.appendChild(all);
+    box.appendChild(reviewsAttribution(block));
+  }
+
   /* ---------- the full breakdown (fullscreen, or a disclosure in place) ---------- */
   /* Everything that argues FOR the verdict rather than stating it. Kept out
      of the inline card on purpose: inline, the card is the verdict and its
@@ -1099,6 +1276,7 @@ EVAL_CARD_HTML = (
       || named(pkg.anchors).length
       || named(pkg.comparisons).length
       || hasStudio(ped)
+      || reviewsBeyondFace(pkg.player_reviews) > 0
       || list((pkg.past || {}).items).length);
   }
   function breakdownNode(parent, pkg) {
@@ -1107,6 +1285,7 @@ EVAL_CARD_HTML = (
     lineageNode(parent, named(pkg.comparisons));
     // FROM THE STUDIO: the shared builder (apps_shared.PEDIGREE_JS).
     studioStrip(parent, pkg.pedigree, (pkg.game || {}).release_year);
+    reviewsBreakdown(parent, pkg.player_reviews);
     pastNode(parent, pkg.past || {});
     errorDetailNode(parent, packageErrors(pkg));
   }
@@ -1143,6 +1322,16 @@ EVAL_CARD_HTML = (
     d.button.classList.add("act-breakdown");
     d.button.classList.add("btn");
     d.button.classList.add("primary");
+    // .bd-open on the card while the in-place breakdown shows, so the face's
+    // review block steps aside (CSS). Two ways it opens: a click (the
+    // shared handler runs first, this one reads the state it left) and a
+    // refused fullscreen request, which reopens through d.setOpen later.
+    function syncOpen() {
+      wrap.classList.toggle("bd-open", d.button.getAttribute("aria-expanded") === "true");
+    }
+    d.button.addEventListener("click", syncOpen);
+    var setOpen = d.setOpen;
+    d.setOpen = function (open) { setOpen(open); syncOpen(); };
     if (appid) storeButton(row, appid);
     wrap.appendChild(row);
     return d.body;
@@ -1176,7 +1365,8 @@ EVAL_CARD_HTML = (
     return line.childNodes.length ? line : null;
   }
   /* Top to bottom inline: the frame, the candidate line, the ground
-     (summary, weakness, pitch, abilities, flavor), the reel, the library
+     (summary, weakness, pitch, abilities, flavor), the player reviews, the
+     reel, the library
      strip, the action row, the provenance, the failure notice. Every part
      is built ONCE: the candidate line and the provenance live in .ev-left
      under the card — where fullscreen shows them — and inline, CSS
@@ -1201,6 +1391,10 @@ EVAL_CARD_HTML = (
     top.appendChild(flow);
     wrap.appendChild(top);
 
+    // Between the ground's flavor text and the reel, across the full width
+    // from 560px so the two quotes can stand side by side.
+    var reviews = reviewsNode(pkg.player_reviews);
+    if (reviews) wrap.appendChild(reviews);
     mediaSlot(wrap, pkg.media || {}, game.name);
     libraryNode(wrap, pkg.similar);
     var more = hasBreakdown(pkg);
@@ -1212,6 +1406,7 @@ EVAL_CARD_HTML = (
       wrap.appendChild(inPlaceBody);
     }
     if (more) {
+      wrap.classList.add("has-bd");
       var fs = el("div", "fs-breakdown");
       flow.appendChild(fs);
       fullscreenBreakdown = { node: fs, pkg: pkg, built: false };

@@ -395,6 +395,90 @@ SAMPLE_FULL_STEAM: dict[str, Any] = {
             "big_catalog": False,
             "hypes": 41,
         },
+        # Invented sample quotes (data/steam_review_quotes.py's item shape):
+        # two per side, one written during early access, one with no link.
+        "player_reviews": {
+            "source": "steam",
+            "language": "english",
+            "positive": [
+                {
+                    "recommended": True,
+                    "text": (
+                        "I came in expecting more Hades and got a game that asks more of "
+                        "you on every run. The new weapons each change how you move, the "
+                        "boons stack in ways the first game never allowed, and the night "
+                        "cycle structure makes every return to the Crossroads feel like "
+                        "progress even when the run goes badly. The music is somehow "
+                        "better. Easily the best thing I have played this year, and I am "
+                        "eighty hours in with no sign of stopping."
+                    ),
+                    "truncated": False,
+                    "helpful_votes": 4812,
+                    "hours_at_review": 81.4,
+                    "created": "2025-09-27",
+                    "early_access": False,
+                    "free_copy": False,
+                    "url": (
+                        "https://steamcommunity.com/profiles/76561198000000001/"
+                        "recommended/1145350/"
+                    ),
+                },
+                {
+                    "recommended": True,
+                    "text": (
+                        "Even in early access this was more polished than most finished "
+                        "games. The surface routes are a genuinely different game from "
+                        "the underworld, and the incantation system gives the hub a reason "
+                        "to exist beyond spending currency."
+                    ),
+                    "truncated": False,
+                    "helpful_votes": 1203,
+                    "hours_at_review": 46.0,
+                    "created": "2024-06-02",
+                    "early_access": True,
+                    "free_copy": False,
+                    "url": None,
+                },
+            ],
+            "negative": [
+                {
+                    "recommended": False,
+                    "text": (
+                        "Beautiful and mechanically excellent, but the grind for upgrade "
+                        "materials wore me down. After forty hours I was replaying routes "
+                        "for a single resource rather than because I wanted to, and the "
+                        "story beats that used to reward a run now arrive in dribs and "
+                        "drabs. If you bounced off the meta-progression in the first game "
+                        "this will not change your mind…"
+                    ),
+                    "truncated": True,
+                    "helpful_votes": 912,
+                    "hours_at_review": 43.2,
+                    "created": "2025-10-11",
+                    "early_access": False,
+                    "free_copy": False,
+                    "url": (
+                        "https://steamcommunity.com/profiles/76561198000000002/"
+                        "recommended/1145350/"
+                    ),
+                },
+                {
+                    "recommended": False,
+                    "text": (
+                        "Performance on my older laptop was rough in the later biomes and "
+                        "the text is small on the Steam Deck. The game itself is great, "
+                        "but I cannot recommend it on low-end hardware yet."
+                    ),
+                    "truncated": False,
+                    "helpful_votes": 233,
+                    "hours_at_review": 12.5,
+                    "created": "2025-10-30",
+                    "early_access": False,
+                    "free_copy": True,
+                    "url": None,
+                },
+            ],
+        },
         "past": {
             "items": [
                 {
@@ -608,7 +692,8 @@ SAMPLE_IGDB_YOUTUBE: dict[str, Any] = {
 }
 
 # 2 — the degraded case: no media, no similar games, no presentation fields,
-# and a partial-data error. Every optional block must simply be absent.
+# and a partial-data error. Every optional block must simply be absent — but
+# the Steam player reviews, which only need the appid: here a lone negative.
 SAMPLE_MINIMAL: dict[str, Any] = {
     "recorded": True,
     "game_id": 9042,
@@ -620,6 +705,7 @@ SAMPLE_MINIMAL: dict[str, Any] = {
             "name": "Grim Harvest",
             "release_year": None,
             "cover_url": None,
+            "steam_appid": 2290170,
         },
         "verdict": "skip",
         "summary": "Thin survival crafter with no hook you haven't already abandoned twice.",
@@ -655,8 +741,34 @@ SAMPLE_MINIMAL: dict[str, Any] = {
         "media": None,
         "similar": None,
         "pedigree": None,
+        "player_reviews": {
+            "source": "steam",
+            "language": "english",
+            "positive": [],
+            "negative": [
+                {
+                    "recommended": False,
+                    "text": (
+                        "The first hour promises a tense survival loop, then the crafting "
+                        "tree runs out and there is nothing left to build toward. Saves "
+                        "corrupted twice on me and the solo developer has not posted an "
+                        "update since last spring. Wait and see if it gets finished."
+                    ),
+                    "truncated": False,
+                    "helpful_votes": 57,
+                    "hours_at_review": 6.3,
+                    "created": "2025-04-19",
+                    "early_access": True,
+                    "free_copy": False,
+                    "url": (
+                        "https://steamcommunity.com/profiles/76561198000000003/"
+                        "recommended/2290170/"
+                    ),
+                },
+            ],
+        },
         "past": None,
-        "errors": ["igdb: no match for 'Grim Harvest'", "steam: no appid resolved"],
+        "errors": ["igdb: no match for 'Grim Harvest'"],
     },
 }
 
@@ -934,9 +1046,9 @@ SAMPLE_WOLVERINE: dict[str, Any] = {
 }
 
 SAMPLES: list[tuple[str, dict[str, Any]]] = [
-    ("full Steam package (mp4 trailer, 8 screenshots, story, craft note, buy_now)", SAMPLE_FULL_STEAM),
+    ("full Steam package (mp4 trailer, 8 screenshots, story, player reviews, buy_now)", SAMPLE_FULL_STEAM),
     ("IGDB package (YouTube trailer, switch2, lineage, big-studio pedigree)", SAMPLE_IGDB_YOUTUBE),
-    ("minimal package (no media/similar/pedigree/presentation, skip)", SAMPLE_MINIMAL),
+    ("minimal package (no media/similar/pedigree/presentation, one negative review, skip)", SAMPLE_MINIMAL),
     ("compact recorded verdict (no package)", SAMPLE_COMPACT),
     ("voided assessment", SAMPLE_VOID),
     ("Binder mock-up: Marvel's Wolverine (IGDB media, PS5, wishlist_for_sale)", SAMPLE_WOLVERINE),

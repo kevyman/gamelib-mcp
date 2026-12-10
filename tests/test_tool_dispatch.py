@@ -24,13 +24,20 @@ from gamelib_mcp.tools.assessment import record_assessment
 _MEDIA_PATCH = patch(
     "gamelib_mcp.tools.assessment.get_game_media", AsyncMock(return_value=None)
 )
+# The package's other network step (Steam's player reviews, fetched beside the
+# media for any game with a Steam appid), neutralized the same way.
+_REVIEWS_PATCH = patch(
+    "gamelib_mcp.tools.assessment.get_review_quotes", AsyncMock(return_value=None)
+)
 
 
 def setUpModule():
     _MEDIA_PATCH.start()
+    _REVIEWS_PATCH.start()
 
 
 def tearDownModule():
+    _REVIEWS_PATCH.stop()
     _MEDIA_PATCH.stop()
 
 
@@ -728,14 +735,31 @@ class ResponseSizeGuardTests(ToolDBTestCase):
             },
             "igdb_id": 5,
         }
-        with patch(
-            "gamelib_mcp.tools.assessment.get_game_media",
-            new=AsyncMock(return_value=media),
+        # Steam's player reviews: capped per side by the fetcher and again
+        # when the package shapes them; a payload over the cap proves the
+        # second gate.
+        quote = {"recommended": True, "text": "q", "truncated": False}
+        reviews = {
+            "source": "steam",
+            "language": "english",
+            "positive": [dict(quote) for _ in range(7)],
+            "negative": [dict(quote, recommended=False) for _ in range(5)],
+        }
+        with (
+            patch(
+                "gamelib_mcp.tools.assessment.get_game_media",
+                new=AsyncMock(return_value=media),
+            ),
+            patch(
+                "gamelib_mcp.tools.assessment.get_review_quotes",
+                new=AsyncMock(return_value=reviews),
+            ),
         ):
             result = await main.record_assessment(
                 game_id=gid,
                 verdict="buy_now",
                 assessed_at="2026-04-01",
+                steam_appid=990001,
                 anchors_cited=[
                     {"name": f"Anchor {i}", "game_id": anchor_id}
                     for i, anchor_id in enumerate(anchors)
@@ -771,6 +795,8 @@ class ResponseSizeGuardTests(ToolDBTestCase):
             "presentation.for_you_if": 4,
             "presentation.story.sentences": 4,
             "presentation.story.sources": 6,
+            "player_reviews.positive": 2,
+            "player_reviews.negative": 2,
         }
         for path, cap in caps.items():
             node = package

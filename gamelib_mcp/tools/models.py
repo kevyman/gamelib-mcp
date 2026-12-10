@@ -958,8 +958,10 @@ class RecordAssessmentResponse(BatchEnvelope):
     # and anchors resolved against the library, craft, fit_call, flags,
     # ownership, time, price, media, the similar-in-library row (owned games
     # sharing this one's tags, each with game_id/similarity/shared_tags),
-    # pedigree (the developer and its release timeline, annotated), past
-    # verdicts, and an
+    # pedigree (the developer and its release timeline, annotated),
+    # player_reviews (Steam's most helpful positive/negative reviews, verbatim
+    # excerpts, ≤2 per side; null without a Steam appid, when nothing is
+    # quotable, or on a failed fetch — see errors), past verdicts, and an
     # `errors` list naming whatever could not be gathered. Left untyped (like
     # the other display blocks here) because it is a render payload read whole
     # by the widget, not a queried structure; batch and void modes omit it.
