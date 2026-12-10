@@ -827,6 +827,7 @@ class StartupSyncTests(unittest.IsolatedAsyncioTestCase):
             "switch2": asyncio.Event(),
             "ps5": asyncio.Event(),
             "xbox": asyncio.Event(),
+            "romm": asyncio.Event(),
         }
         release = asyncio.Event()
 
@@ -855,6 +856,9 @@ class StartupSyncTests(unittest.IsolatedAsyncioTestCase):
         async def xbox_sync() -> dict:
             return await make_sync("xbox", {"platform": "xbox", "synced": True})
 
+        async def romm_sync() -> dict:
+            return await make_sync("romm", {"platform": "romm", "synced": True})
+
         with (
             _stub_sync_side_effects(),
             patch("gamelib_mcp.tools.admin.fetch_library", AsyncMock(side_effect=steam_sync)),
@@ -863,6 +867,7 @@ class StartupSyncTests(unittest.IsolatedAsyncioTestCase):
             patch("gamelib_mcp.tools.admin.sync_nintendo", AsyncMock(side_effect=nintendo_sync)),
             patch("gamelib_mcp.tools.admin.sync_psn", AsyncMock(side_effect=psn_sync)),
             patch("gamelib_mcp.tools.admin.sync_xbox", AsyncMock(side_effect=xbox_sync)),
+            patch("gamelib_mcp.tools.admin.sync_romm", AsyncMock(side_effect=romm_sync)),
             patch("gamelib_mcp.tools.admin.detect_farmed_games", AsyncMock(return_value={"candidates": 0})) as mock_detect,
         ):
             refresh_task = asyncio.create_task(admin_tools.run_library_sync())
@@ -883,6 +888,7 @@ class StartupSyncTests(unittest.IsolatedAsyncioTestCase):
                 "switch2": {"platform": "switch2", "synced": True, "play_history_rows": 0},
                 "ps5": {"platform": "ps5", "synced": True, "play_history_rows": 0},
                 "xbox": {"platform": "xbox", "synced": True, "play_history_rows": 0},
+                "romm": {"platform": "romm", "synced": True, "play_history_rows": 0},
             },
         )
         mock_detect.assert_awaited_once_with(dry_run=False)

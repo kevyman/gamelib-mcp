@@ -682,7 +682,7 @@ class GetSyncStatusTests(ToolDBTestCase):
         status = await admin.get_sync_status()
         self.assertEqual(status["status"], "idle")
         self.assertEqual(
-            set(status["platforms"]), {"steam", "epic", "gog", "switch2", "ps5", "xbox"}
+            set(status["platforms"]), {"steam", "epic", "gog", "switch2", "ps5", "xbox", "romm"}
         )
         self.assertEqual(status["platforms"]["steam"]["state"], "pending")
 

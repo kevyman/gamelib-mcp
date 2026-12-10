@@ -685,6 +685,32 @@ def inspect_xbox(last_sync: LastSyncMeta | None = None) -> IntegrationStatus:
     )
 
 
+def inspect_romm(last_sync: LastSyncMeta | None = None) -> IntegrationStatus:
+    required = ["ROMM_BASE_URL", "ROMM_API_TOKEN"]
+    detected = [name for name in required if os.getenv(name, "").strip()]
+    configured = detected == required
+    auth_stale = (last_sync or {}).get("last_error_classification") == "auth_stale"
+    status = "ready"
+    summary = "RomM catalog sync is configured."
+    if not configured:
+        status = "unconfigured"
+        summary = "Set ROMM_BASE_URL and ROMM_API_TOKEN to connect RomM."
+    elif auth_stale:
+        status = "stale"
+        summary = "Check that ROMM_API_TOKEN is valid and grants roms.read."
+    return IntegrationStatus(
+        platform="romm",
+        overall_status=status,
+        active_backend="romm_api" if configured else None,
+        summary=summary,
+        capabilities=[CapabilityStatus("ownership", status, summary)],
+        required_inputs=required,
+        detected_inputs=detected,
+        remediation_steps=[] if status == "ready" else [summary],
+        last_sync=last_sync or {},
+    )
+
+
 def _safe_inspect(
     platform: str,
     inspector: Callable[[LastSyncMeta | None], IntegrationStatus],
