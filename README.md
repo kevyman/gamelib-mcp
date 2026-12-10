@@ -1,20 +1,38 @@
 # gamelib-mcp
 
-A self-hosted [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant answer "what should I play next?" from the games you actually own across Steam, Epic, GOG, Nintendo Switch, PlayStation and Xbox.
+A self-hosted [Model Context Protocol](https://modelcontextprotocol.io/) server that tracks what you own, play and spend on games across six platforms, so an AI assistant can tell you whether to buy a game, whether a bundle is worth it, and what to play tonight.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/discover-cards-dark.webp">
-  <img src="docs/assets/discover-cards-light.webp" width="760" alt="Eight game cards returned by discover_games, ranked by taste match from 73% to 47%, each showing estimated hours to beat, owning platform, Metacritic and OpenCritic scores, Steam review sentiment and the tags that matched.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/evaluation-card-dark.webp">
+  <img src="docs/assets/evaluation-card-light.webp" width="760" alt="An evaluation card for Marvel's Wolverine with the verdict Wishlist for a sale, wait for about 40 euros. It shows an OpenCritic score of 79, the player's recent pace of 2.6 hours a week, the 69.99 euro price seen on PS5, a 12 hour main story and a probable taste fit. Listed weaknesses are repetitive combat, the lowest-rated PlayStation Studios PS5 game, and an unplayed substitute already owned: Guardians of the Galaxy.">
 </picture>
 
-<sup>The game-card widget for a `discover_games` taste-match query, rendered from a saved response with the repo's preview scripts (`scripts/preview_game_cards.py`). Cover art comes from IGDB and belongs to the respective publishers.</sup>
+<sup>The evaluation card for a buy-or-skip question, rendered from one of the repo's sample assessments (`scripts/preview_eval_card.py`). Cover art comes from IGDB and belongs to its publisher.</sup>
 
-It syncs ownership and playtime from each platform into one SQLite database, enriches every game with completion times, critic scores, compatibility and community tags, learns your taste from your ratings, and exposes all of it as 33 MCP tools. Then you ask in plain language:
+The verdict above is not a review score. It weighs the game's reception against *your* library: a similar game you already own and have not played, the game you are in the middle of, how many hours a week you actually play, and what the game costs today against what it is likely to drop to. gamelib-mcp collects that data; three assistant skills that ship in this repo turn it into advice.
 
-- *"What should I play next? I have about ten hours."*
-- *"Find me something cozy I already own that runs on the Steam Deck."*
-- *"How big is my backlog, honestly?"*
-- *"Is this month's bundle worth it for the games I don't have?"*
+## The advice
+
+| You ask | Skill | What it weighs | You get |
+|---|---|---|---|
+| *"Should I get Hades II?"* | [`game-quality`](skills/game-quality/SKILL.md) | **Craft** (critic and player reception, adjusted for sample size), **fit** (your taste profile, anchored on games you rated and played), **context** (price, length, your pace, what you already own) | One verdict: buy now, wishlist for a sale, try the demo, skip, or play what you own instead |
+| *"Is this month's Humble Choice worth it?"* | [`bundle-evaluation`](skills/bundle-evaluation/SKILL.md) | Only the good games in it that you do not own and would want. Owned games and filler count for nothing, and the publisher's "$466 value" never enters the math | Buy, buy at a lower tier, buy only if you want X and Y, or skip |
+| *"What should I play? I have two hours."* | [`backlog-triage`](skills/backlog-triage/SKILL.md) | The session you actually have, the game you already have momentum in, taste fit, contrast with what you just played, and your own pattern of abandoning games | Two or three picks from games you own, each with a one-line reason |
+
+Every buy-or-skip verdict is recorded with its components. `get_stats(report="calibration")` later compares those verdicts with what you went on to buy, play and rate, so you can see whether the advice held up.
+
+The skills are plain Markdown, versioned in [`skills/`](skills/) and served by the server itself through `get_skill`, so the methodology an assistant follows always matches the tools it calls.
+
+## What the advice is built on
+
+The server keeps one SQLite database that it fills in and keeps current:
+
+- **What you own.** Steam, Epic, GOG, Nintendo Switch, PlayStation and Xbox, merged so a game owned on two platforms is one game.
+- **What you play.** Playtime per platform and a daily history, which gives your real weekly pace and what you played in any window.
+- **What you paid.** Purchase history imported from the storefronts and Humble, bundle prices split across their games, and spend by year and source.
+- **What you like.** Ratings from Backloggd and Steam, or given in chat with `rate_game`, turned into per-tag affinity scores.
+- **What you want.** Wishlists with current and all-time-low prices from IsThereAnyDeal and DekuDeals.
+- **What everyone else thinks.** Critic scores (OpenCritic, Metacritic), Steam review sentiment, completion times (HowLongToBeat), Steam Deck compatibility (ProtonDB) and metadata (IGDB).
 
 ## Status and scope
 
@@ -23,6 +41,7 @@ Version 1.0.1; changes are in [CHANGELOG.md](CHANGELOG.md). Before you invest ti
 - **One deployment serves one person.** There are no accounts or per-user tables, by design ([ADR 0001](docs/adr/0001-single-user.md)).
 - **You host it.** There is no hosted service. Local use needs Python or Docker; using it from claude.ai or ChatGPT needs a public HTTPS deployment with GitHub OAuth ([deploy.md](deploy.md)).
 - **A Steam account is required.** `STEAM_API_KEY` and `STEAM_ID` are mandatory; every other platform is optional.
+- **The advice is as good as your data.** Fit comes from your ratings and playtime, so a library with few ratings or little history gets weaker, more hedged verdicts.
 - **Several integrations are unofficial.** Nintendo, Epic, GOG and Humble rely on session cookies or third-party CLIs, and HowLongToBeat, Backloggd, Metacritic and OpenCritic are scraped. They can break when a site changes; `get_integration_status` reports what is working.
 - **Enrichment is slow the first time.** The Steam library arrives in one call, but filling in a large library from rate-limited sources runs in the background for hours. Search, stats and Steam data work immediately.
 
@@ -66,16 +85,36 @@ claude mcp add --transport http gamelib http://localhost:8000/mcp
 
 **Any other client** that speaks Streamable HTTP can use the same endpoint. Browser-based clients must be listed in `MCP_ALLOWED_ORIGINS`; native and CLI clients that send no `Origin` header are unaffected.
 
-Once connected, ask *"sync my library and tell me what's in my backlog"*.
+### Install the skills
 
-## What it does
+An assistant can load a skill on request with `get_skill`, but installing the skills makes them trigger on their own when you ask a buy, bundle or what-to-play question. Build the installable stubs from a checkout:
 
-- **One library across platforms.** Each game is a single canonical row with per-platform ownership and playtime, so a game owned on both Steam and Switch is counted once.
-- **Enrichment.** Completion times (HowLongToBeat), Linux and Steam Deck compatibility (ProtonDB), critic scores (OpenCritic, Metacritic), metadata and identity (IGDB), community sentiment and tags (Steam reviews, SteamSpy).
-- **Discovery that learns your taste.** Ratings from Backloggd and Steam, or given in chat with `rate_game`, become per-tag affinity scores. `discover_games` ranks unplayed games by mood ("cozy", "souls"), taste match with the tags that explain each pick, critic score, or value.
-- **Backlog and spending reports.** Backlog size, platform overlap, play history, spend by year and source, and series you started but do not fully own.
-- **Wishlist and deal alerts.** Current prices through IsThereAnyDeal and DekuDeals, with optional Discord or Slack alerts when a wishlisted game hits your target price or an all-time low.
-- **Buy-or-skip assessments.** Three assistant skills (`game-quality`, `backlog-triage`, `bundle-evaluation`) are served from this repo through `get_skill`. Verdicts are recorded and later compared against what you actually bought, played and rated with `get_stats(report="calibration")`.
+```bash
+python scripts/package_skills.py   # writes dist/skill-stubs/
+```
+
+- **Claude Code:** `cp -r dist/skill-stubs/game-quality ~/.claude/skills/` (repeat for `bundle-evaluation` and `backlog-triage`).
+- **claude.ai:** upload each `dist/skill-stubs/<name>.zip` under Settings → Capabilities.
+
+A stub only tells the assistant to fetch the current methodology from the server, so skill updates need no reinstall. [skills/README.md](skills/README.md) covers full-text installs.
+
+Then ask *"is Hades II worth it for me?"* or *"what should I play tonight?"*.
+
+## What else it does
+
+Beyond the three skills, the same data is available directly:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/discover-cards-dark.webp">
+  <img src="docs/assets/discover-cards-light.webp" width="760" alt="Eight game cards returned by discover_games, ranked by taste match from 73% to 47%, each showing estimated hours to beat, owning platform, Metacritic and OpenCritic scores, Steam review sentiment and the tags that matched.">
+</picture>
+
+<sup>`discover_games` ranking unplayed games by taste match, rendered from a saved response.</sup>
+
+- **Discovery.** `discover_games` ranks unplayed games by mood ("cozy", "souls"), taste match with the tags that explain each pick, critic score, or value.
+- **Reports.** Backlog size and years to clear it, platform overlap, play history, spending, and series you started but do not fully own.
+- **Deal alerts.** Optional Discord or Slack messages when a wishlisted game hits your target price or an all-time low.
+- **Library repair.** `check_library` finds duplicates, mis-nested DLC and price anomalies, and `merge_games`, `split_game` and `update_game` fix them. Manual edits survive later syncs.
 - **Operator view.** `get_integration_status`, `/admin/integrations` (JSON) and `/admin/integrations/ui` (HTML) show per-platform readiness, missing credentials and how to fix them.
 
 ### Platforms
