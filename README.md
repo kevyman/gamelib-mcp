@@ -19,6 +19,36 @@ The verdict above is not a review score. It weighs the game's reception against 
 | *"Is this month's Humble Choice worth it?"* | [`bundle-evaluation`](skills/bundle-evaluation/SKILL.md) | Only the good games in it that you do not own and would want. Owned games and filler count for nothing, and the publisher's "$466 value" never enters the math | Buy, buy at a lower tier, buy only if you want X and Y, or skip |
 | *"What should I play? I have two hours."* | [`backlog-triage`](skills/backlog-triage/SKILL.md) | The session you actually have, the game you already have momentum in, taste fit, contrast with what you just played, and your own pattern of abandoning games | Two or three picks from games you own, each with a one-line reason |
 
+### Bundles
+
+A bundle is nearly always a deal on paper, so "is it cheap?" decides nothing. `bundle-evaluation` asks what is actually in it *for you*:
+
+1. **Ownership screen.** Every game in the bundle is checked against your library in one call, across all platforms, with what you paid for the ones you already own.
+2. **Quality rank.** Every game you do not own is ranked by sample-adjusted rating, so you can see where the advertised headliner really sits among its bundle-mates.
+3. **Wanted shortlist.** Taste fit, a series you collect or a standout game makes something wanted; the rest is filler and counts for nothing.
+4. **Price check, last.** The wanted games' realistic prices (current deals and all-time lows, not list price) must beat the bundle price. For tiers, each step up is judged on the extra games it adds.
+
+The answer comes back as a table of every game with a single verdict underneath. An illustrative example with invented titles:
+
+```text
+Spring Indie Bundle — €14 (7 games: 3 owned, 2 wanted, 2 filler)
+
+| # | Game           | Quality                    | Owned?           | Want      | Why                              | Realistic price |
+|---|----------------|----------------------------|------------------|-----------|----------------------------------|-----------------|
+| 1 | Lanternfall    | 0.91 excellent (94% of 38k)| no               | must-have | strong fit, anchors: two 9s      | €12             |
+| 2 | Tidewright     | 0.86 very good (OC 84)     | no               | nice      | short, fits your weeknight pace  | €8              |
+| 3 | Vault Runners  | 0.84 very good             | no               | filler    | live-service, you drop these     | —               |
+| 4 | Dustline       | 0.71 divisive              | no               | filler    | never bundled, but mid-ranked    | —               |
+| — | Three others   | —                          | Steam, €9 total  | —         | already owned                    | —               |
+
+Wanted subset: Lanternfall + Tidewright ≈ €20 vs. bundle €14
+Verdict: Buy
+```
+
+Two things make this more than a price comparison. For a subscription such as Humble Choice, the skill first computes from your own purchase and play history how many of your recent claimed months you actually played anything from, and recommends pausing when the answer is none. And if you do buy, the same game list becomes the purchase record: `import_purchases` or `split_bundle_acquisition` splits the price across the games, so your spending reports stay accurate.
+
+### Did the advice hold up?
+
 Every buy-or-skip verdict is recorded with its components. `get_stats(report="calibration")` later compares those verdicts with what you went on to buy, play and rate, so you can see whether the advice held up.
 
 The skills are plain Markdown, versioned in [`skills/`](skills/) and served by the server itself through `get_skill`, so the methodology an assistant follows always matches the tools it calls.
