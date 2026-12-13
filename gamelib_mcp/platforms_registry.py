@@ -92,6 +92,11 @@ PLATFORMS: tuple[PlatformSpec, ...] = (
         sync=("gamelib_mcp.data.xbox", "sync_xbox"),
         inspector_attr="inspect_xbox",
     ),
+    PlatformSpec(
+        "romm",
+        sync=("gamelib_mcp.data.romm", "sync_romm"),
+        inspector_attr="inspect_romm",
+    ),
     # Manual-only stores: no sync backend, no inspector.
     PlatformSpec("itchio"),
     PlatformSpec("ea", aliases=("origin",)),

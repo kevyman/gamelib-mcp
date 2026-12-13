@@ -32,6 +32,7 @@ from ..data.epic import sync_epic  # noqa: F401
 from ..data.gog import sync_gog  # noqa: F401
 from ..data.nintendo import NINTENDO_TITLE_ID, sync_nintendo  # noqa: F401
 from ..data.psn import sync_psn  # noqa: F401
+from ..data.romm import sync_romm  # noqa: F401
 from ..data.steam_xml import fetch_library  # noqa: F401
 from ..data.title_normalization import normalize_search_text
 from ..data.xbox import sync_xbox  # noqa: F401

@@ -278,7 +278,7 @@ async def set_hardware_preference(platforms: list[str]) -> dict:
     platforms: ordered list, highest priority first.
     e.g. ["switch2", "ps5", "steam"]
 
-    Valid values: steam, epic, gog, switch2 (aka nintendo/switch), ps5, itchio, xbox, ea (aka origin), ubisoft (aka uplay), other.
+    Valid values: steam, epic, gog, switch2 (aka nintendo/switch), ps5, itchio, xbox, romm, ea (aka origin), ubisoft (aka uplay), other.
     """
     normalized = [_validate_platform(p, LIBRARY_PLATFORMS) for p in platforms]
     await set_meta("hardware_preference", json.dumps(normalized))
@@ -318,7 +318,7 @@ async def add_game_to_platform(
     game_id: Target an existing game by id instead of by name. Never creates a
         game (an unknown id is an error), which makes it the safe way to edit a
         row that already exists. Provide name or game_id, not both.
-    platform: steam | epic | gog | nintendo | switch2 | ps5 | itchio | xbox | ea | ubisoft | other (aliases: origin→ea, uplay→ubisoft)
+    platform: steam | epic | gog | nintendo | switch2 | ps5 | itchio | xbox | romm | ea | ubisoft | other (aliases: origin→ea, uplay→ubisoft)
     identifier_type: Optional store identifier type (e.g. 'steam_appid', 'gog_product_id').
         With owned=True, attaches to the new platform-ownership row. With
         owned=False, only 'steam_appid' (with platform='steam') is accepted —
