@@ -1059,6 +1059,56 @@ async def _run_wishlist_already_owned(*, apply: bool, options: dict[str, Any]) -
     return findings, {}
 
 
+# --- adapters: wishlist.owned_elsewhere ------------------------------------
+
+
+async def _run_wishlist_owned_elsewhere(*, apply: bool, options: dict[str, Any]) -> CheckOutcome:
+    # One finding per wishlist ROW, so a game wishlisted on two platforms
+    # reports twice. Owning it elsewhere is often deliberate (a PC copy of a
+    # console game), hence a notice with no repair: suppress the pair to mute it.
+    async with get_db() as db:
+        rows = await db.execute_fetchall(
+            """SELECT w.id AS wishlist_id, w.game_id, w.platform, w.wishlisted_at, w.source,
+                      g.name,
+                      (SELECT json_group_array(platform) FROM (
+                           SELECT DISTINCT gp.platform FROM game_platforms gp
+                            WHERE gp.game_id = w.game_id AND gp.owned = 1
+                              AND gp.platform <> w.platform
+                            ORDER BY gp.platform
+                       )) AS owned_on
+               FROM game_wishlist w
+               JOIN games g ON g.id = w.game_id
+               WHERE EXISTS (
+                   SELECT 1 FROM game_platforms gp
+                    WHERE gp.game_id = w.game_id AND gp.owned = 1
+                      AND gp.platform <> w.platform
+               )
+               ORDER BY g.name COLLATE NOCASE, w.id"""
+        )
+    findings = []
+    for row in rows:
+        owned_on = json.loads(row["owned_on"] or "[]")
+        findings.append(
+            _finding(
+                "wishlist.owned_elsewhere",
+                "notice",
+                f"'{row['name']}' is wishlisted on {row['platform']} but already owned on "
+                f"{', '.join(owned_on)} — buying it there would be a second copy; "
+                "suppress this finding if that is deliberate",
+                game_id=row["game_id"],
+                name=row["name"],
+                evidence={
+                    "platform": row["platform"],
+                    "owned_on": owned_on,
+                    "source": row["source"],
+                    "wishlisted_at": row["wishlisted_at"],
+                },
+                suggested_action=None,
+            )
+        )
+    return findings, {}
+
+
 # --- adapters: playtime.snapshot_regression (Phase B, new) ------------------
 
 
@@ -2105,6 +2155,17 @@ CHECKS: dict[str, CheckSpec] = {
             writes_on_apply=False,
             default_severity="warning",
             runner=_run_wishlist_already_owned,
+        ),
+        _spec(
+            "wishlist.owned_elsewhere",
+            description=(
+                "A game_wishlist row whose game is already owned on a DIFFERENT "
+                "platform — sometimes deliberate, so a notice: suppress to mute"
+            ),
+            network=None,
+            writes_on_apply=False,
+            default_severity="notice",
+            runner=_run_wishlist_owned_elsewhere,
         ),
         _spec(
             "playtime.snapshot_regression",

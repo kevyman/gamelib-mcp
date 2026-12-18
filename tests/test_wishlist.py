@@ -304,6 +304,47 @@ class GetWishlistTests(ToolDBTestCase):
         self.assertTrue(result["items"][0]["owned"])
 
 
+class GetWishlistOwnedOnTests(ToolDBTestCase):
+    async def _seed(self):
+        elsewhere = await seed_game("Owned Elsewhere")
+        await add_platform(elsewhere, "switch2", owned=1)
+        await add_platform(elsewhere, "ps5", owned=1)
+        await db_module.upsert_wishlist_entry(elsewhere, "steam", source="steam")
+        nowhere = await seed_game("Owned Nowhere")
+        await db_module.upsert_wishlist_entry(nowhere, "steam", source="steam")
+        return elsewhere, nowhere
+
+    async def test_every_item_carries_owned_on(self):
+        elsewhere, nowhere = await self._seed()
+        items = {i["game_id"]: i for i in (await platforms.get_wishlist())["items"]}
+        self.assertEqual(items[elsewhere]["owned_on"], ["ps5", "switch2"])
+        self.assertIs(items[elsewhere]["owned"], False)
+        self.assertEqual(items[nowhere]["owned_on"], [])
+
+    async def test_retired_ownership_is_not_listed(self):
+        gid = await seed_game("Refunded")
+        await add_platform(gid, "ps5", owned=0)
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+        result = await platforms.get_wishlist()
+        self.assertEqual(result["items"][0]["owned_on"], [])
+
+    async def test_exclude_owned_elsewhere_drops_rows_and_recounts(self):
+        _, nowhere = await self._seed()
+        result = await platforms.get_wishlist(exclude_owned_elsewhere=True)
+        self.assertEqual([i["game_id"] for i in result["items"]], [nowhere])
+        self.assertEqual(result["total_matches"], 1)
+        self.assertFalse(result["has_more"])
+
+    async def test_exclude_keeps_a_row_owned_only_on_its_own_platform(self):
+        # That is wishlist.already_owned's stale-row case, not "elsewhere".
+        gid = await seed_game("Stale Entry")
+        await add_platform(gid, "steam", owned=1)
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+        result = await platforms.get_wishlist(exclude_owned_elsewhere=True)
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["items"][0]["owned_on"], ["steam"])
+
+
 class ParseSteamAddedAtTests(unittest.TestCase):
     def test_parses_epoch_int(self):
         self.assertEqual(

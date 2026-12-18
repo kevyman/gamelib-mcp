@@ -1004,6 +1004,88 @@ class WishlistAlreadyOwnedTests(ToolDBTestCase):
         self.assertIsNone(finding["suggested_action"])
 
 
+class WishlistOwnedElsewhereTests(ToolDBTestCase):
+    _CHECK = "wishlist.owned_elsewhere"
+
+    async def test_owned_nowhere_reports_nothing(self):
+        gid = await seed_game("Not Owned Yet")
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+        result = await checks.run_library_checks(checks=[self._CHECK])
+        self.assertEqual(result["findings"], [])
+
+    async def test_owned_on_one_other_platform(self):
+        gid = await seed_game("Laika: Aged Through Blood")
+        await add_platform(gid, "switch2", owned=1)
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+
+        result = await checks.run_library_checks(checks=[self._CHECK])
+        self.assertEqual(len(result["findings"]), 1)
+        finding = result["findings"][0]
+        _assert_envelope(self, finding)
+        self.assertEqual(finding["severity"], "notice")
+        self.assertEqual(finding["game_id"], gid)
+        self.assertEqual(finding["evidence"]["platform"], "steam")
+        self.assertEqual(finding["evidence"]["owned_on"], ["switch2"])
+        self.assertIn("switch2", finding["message"])
+        self.assertIsNone(finding["suggested_action"])
+        # The same-platform check stays out of it.
+        same = await checks.run_library_checks(checks=["wishlist.already_owned"])
+        self.assertEqual(same["findings"], [])
+
+    async def test_owned_on_several_platforms_lists_them_sorted(self):
+        gid = await seed_game("Cat Quest II")
+        for platform in ("ps5", "gog", "epic"):
+            await add_platform(gid, platform, owned=1)
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+
+        result = await checks.run_library_checks(checks=[self._CHECK])
+        self.assertEqual(result["findings"][0]["evidence"]["owned_on"], ["epic", "gog", "ps5"])
+
+    async def test_wishlisted_on_two_platforms_reports_one_finding_per_row(self):
+        gid = await seed_game("DRAGON QUEST BUILDERS 2")
+        await add_platform(gid, "xbox", owned=1)
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+        await db_module.upsert_wishlist_entry(gid, "switch2", source="dekudeals")
+
+        result = await checks.run_library_checks(checks=[self._CHECK])
+        self.assertEqual(
+            sorted(f["evidence"]["platform"] for f in result["findings"]), ["steam", "switch2"]
+        )
+        self.assertTrue(all(f["evidence"]["owned_on"] == ["xbox"] for f in result["findings"]))
+
+    async def test_same_platform_ownership_alone_is_not_elsewhere(self):
+        gid = await make_steam_game("Wishlisted But Owned", 5002)
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+        result = await checks.run_library_checks(checks=[self._CHECK])
+        self.assertEqual(result["findings"], [])
+
+    async def test_retired_ownership_is_ignored(self):
+        gid = await seed_game("Refunded Elsewhere")
+        await add_platform(gid, "ps5", owned=0)
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+        result = await checks.run_library_checks(checks=[self._CHECK])
+        self.assertEqual(result["findings"], [])
+
+    async def test_suppression_mutes_a_deliberate_double_dip(self):
+        gid = await seed_game("Outer Wilds")
+        await add_platform(gid, "xbox", owned=1)
+        await db_module.upsert_wishlist_entry(gid, "steam", source="steam")
+
+        await checks.run_library_checks(
+            checks=[self._CHECK], suppress=[{"check": self._CHECK, "game_id": gid}]
+        )
+        later = await checks.run_library_checks(checks=[self._CHECK])
+        self.assertEqual(later["findings"], [])
+        self.assertEqual(later["suppressed_count"], 1)
+
+    async def test_listed_in_catalog_as_offline_notice(self):
+        catalog = await checks.run_library_checks(list_checks=True)
+        entry = next(c for c in catalog["catalog"] if c["id"] == self._CHECK)
+        self.assertEqual(entry["default_severity"], "notice")
+        self.assertIsNone(entry["network"])
+        self.assertTrue(entry["description"])
+
+
 class PlaytimeSnapshotRegressionTests(ToolDBTestCase):
     async def _insert_snapshot(self, game_id, platform, date, minutes):
         async with db_module.get_db() as db:

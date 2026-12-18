@@ -314,6 +314,7 @@ async def get_wishlist_deals(
     min_cut_pct: int | None = None,
     refresh: bool = False,
     preference_override_ratio: float = _DEFAULT_OVERRIDE_RATIO,
+    exclude_owned_elsewhere: bool = False,
 ) -> dict:
     """
     Current prices/deals for wishlist games, one entry per game, with a
@@ -355,6 +356,14 @@ async def get_wishlist_deals(
     The DekuDeals (switch2) scrape has no history-of-record behind it, so its
     rows leave all three NULL and answer `at_history_low: false` — "no known
     low" is never read as "lowest ever".
+
+    Every entry carries `owned_on` — the platforms the game is ALREADY owned
+    on ([] when owned nowhere). An owned platform is never offered as an
+    option, but the game is still priced on the others, so a non-empty list
+    means the recommendation is a SECOND copy; `recommendation_reason` then
+    ends with "already owned on <platforms>". exclude_owned_elsewhere=True
+    drops those games (from `unpriced` too) and reports how many as
+    `excluded_owned_elsewhere`.
 
     platform filters by where the game is WISHLISTED, not where the
     recommendation lands. max_price/min_cut_pct keep a game if
@@ -544,7 +553,14 @@ async def get_wishlist_deals(
 
     deals: list[dict[str, Any]] = []
     unpriced: list[str] = []
+    excluded_owned_elsewhere = 0
     for game_id, state in games.items():
+        owned_on = sorted(state["owned_platforms"])
+        if exclude_owned_elsewhere and owned_on:
+            # Every option below is on a platform the game is NOT owned on,
+            # so any ownership at all makes the purchase a second copy.
+            excluded_owned_elsewhere += 1
+            continue
         options = []
         for price_platform, by_shop in state["prices"].items():
             if price_platform in state["owned_platforms"]:
@@ -571,12 +587,15 @@ async def get_wishlist_deals(
             unpriced.append(state["name"])
             continue
         recommended, reason = _pick_recommended(options, hw_pref, preference_override_ratio)
+        if owned_on:
+            reason = f"{reason}; already owned on {', '.join(owned_on)}"
         entry = {
             "game_id": game_id,
             "name": state["name"],
             **recommended,
             "wishlisted_at": min(state["wishlisted_on"].values()),
             "wishlisted_on": sorted(state["wishlisted_on"]),
+            "owned_on": owned_on,
             "recommendation_reason": reason,
             "alternatives": [o for o in options if o is not recommended],
             "at_history_low": _at_history_low(recommended),
@@ -622,6 +641,8 @@ async def get_wishlist_deals(
         response["switch2_availability_unknown"] = switch2_availability_unknown
     if availability_pending:
         response["availability_pending"] = availability_pending
+    if excluded_owned_elsewhere:
+        response["excluded_owned_elsewhere"] = excluded_owned_elsewhere
     if len(currencies) > 1:
         response["currency_note"] = (
             f"deals span multiple currencies ({', '.join(sorted(currencies))}); "
