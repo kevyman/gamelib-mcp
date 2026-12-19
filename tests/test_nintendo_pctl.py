@@ -197,3 +197,49 @@ async def _async(value):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_PLAYED_DAY = {
+    "date": "2026-12-18",
+    "players": [
+        {"playedGames": [{"meta": {"applicationId": "0100AAA", "title": "A"}, "playingTime": 30}]}
+    ],
+}
+
+
+class TestFetchDeviceFailures(unittest.IsolatedAsyncioTestCase):
+    """A feed that fails for every console must raise, not read as "no play"."""
+
+    async def _fetch(self, responses):
+        """Run the fetch against fake consoles; an Exception value is raised for that console."""
+        import pynintendoparental
+        from pynintendoparental import authenticator
+
+        async def summaries(device_id):
+            answer = responses[device_id]
+            if isinstance(answer, Exception):
+                raise answer
+            return {"json": {"dailySummaries": answer}}
+
+        fake = mock.Mock()
+        fake.devices = {d: mock.Mock(device_id=d) for d in responses}
+        fake._api.async_get_device_daily_summaries = summaries
+        auth = mock.Mock()
+        auth.async_complete_login = mock.AsyncMock()
+        with mock.patch.object(nintendo_pctl, "_load_pctl_session_token", return_value="tok"), \
+             mock.patch.object(authenticator, "Authenticator", return_value=auth), \
+             mock.patch.object(
+                 pynintendoparental.NintendoParental, "create", new=mock.AsyncMock(return_value=fake)
+             ):
+            return await nintendo_pctl.fetch_pctl_play_summaries()
+
+    async def test_every_console_failing_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "update_required"):
+            await self._fetch({"d1": RuntimeError("HTTP 400: update_required")})
+
+    async def test_one_console_failing_keeps_the_others(self):
+        rows = await self._fetch({"d1": RuntimeError("boom"), "d2": [_PLAYED_DAY]})
+        self.assertEqual([(r["device_id"], r["playtime_minutes"]) for r in rows], [("d2", 30)])
+
+    async def test_no_consoles_is_an_empty_result(self):
+        self.assertEqual(await self._fetch({}), [])
