@@ -486,6 +486,9 @@ class WishlistItem(FlexibleModel):
     wishlisted_at: str | None = None
     source: str | None = None
     owned: bool
+    # Every platform the game is owned on ([] = nowhere); `owned` above only
+    # answers for the platform this row is wishlisted on.
+    owned_on: list[str] = Field(default_factory=list)
     # base_game (the common case) or a nested type (dlc/expansion/edition/…)
     # when the wishlisted item is itself DLC/an edition rather than a base game.
     content_type: str | None = None
@@ -522,6 +525,9 @@ class GetWishlistResponse(FlexibleModel):
     switch2_lookups_not_found: int | None = None
     switch2_availability_unknown: int | None = None
     availability_pending: int | None = None
+    # with_prices + exclude_owned_elsewhere: games dropped for being owned on
+    # another platform; omitted when zero.
+    excluded_owned_elsewhere: int | None = None
 
 
 class SessionIngestLinkResponse(FlexibleModel):
@@ -830,6 +836,9 @@ class WishlistDealEntry(FlexibleModel):
     at_history_low: bool | None = None
     wishlisted_at: str | None = None
     wishlisted_on: list[str] = Field(default_factory=list)
+    # Platforms the game is already owned on; non-empty means the recommended
+    # purchase would be a second copy.
+    owned_on: list[str] = Field(default_factory=list)
     recommendation_reason: str | None = None
     alternatives: list[WishlistDealAlternative] = Field(default_factory=list)
     # Latest recorded verdict ({verdict, assessed_at, target_price}), absent

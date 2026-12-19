@@ -6,6 +6,15 @@ All notable changes to gamelib-mcp. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- The wishlist no longer hides that a game is already owned on another
+  platform. `get_wishlist` reports `owned_on` on every item in both modes, a
+  deal's `recommendation_reason` ends with "already owned on <platforms>",
+  and `exclude_owned_elsewhere=True` drops those games. The new
+  `check_library` check `wishlist.owned_elsewhere` (a notice, suppressible)
+  lists every such row; `wishlist.already_owned` is unchanged and still
+  covers only the same-platform case.
+
 ### Changed
 - `bundle-evaluation` 2.0.0: quality leads, money confirms. Every unowned
   constituent is ranked by sample-adjusted rating before any triage or

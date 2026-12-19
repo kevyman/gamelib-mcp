@@ -889,7 +889,7 @@ async def check_library(
     - spend: spend.duplicate_purchase, spend.price_anomaly,
       spend.unconfirmed_ownership
     - sync: sync.platform_error, sync.staleness
-    - wishlist: wishlist.already_owned
+    - wishlist: wishlist.already_owned, wishlist.owned_elsewhere
 
     - WRITES only when listed in `apply`, and only these: playtime.farming sets
       is_farmed=1; extid.igdb_drift clears a wrong igdb_id + cover;
@@ -967,6 +967,7 @@ async def get_wishlist(
     preference_override_ratio: float = 0.5,
     limit: int = 100,
     offset: int = 0,
+    exclude_owned_elsewhere: bool = False,
 ) -> GetWishlistResponse:
     """
     List wishlist items — games wanted but not necessarily owned, optionally priced.
@@ -981,6 +982,10 @@ async def get_wishlist(
     100, max 500) / offset, with total_matches and has_more. An item whose game
     carries a recorded verdict (record_assessment) also has `assessment`: the
     latest verdict, its date and the target price it named.
+
+    Both modes report owned_on: the platforms the game is ALREADY owned on ([]
+    = nowhere). Non-empty means buying it is a second copy; a deal's
+    recommendation_reason says so. exclude_owned_elsewhere=True drops those.
 
     with_prices=True instead returns current deals — one entry per game,
     cheapest-recommended first, honoring set_hardware_preference's platform
@@ -1014,10 +1019,11 @@ async def get_wishlist(
     if with_prices:
         from .tools.deals import get_wishlist_deals as _deals
         return await _deals(
-            platform, max_price, min_cut_pct, refresh, preference_override_ratio
+            platform, max_price, min_cut_pct, refresh, preference_override_ratio,
+            exclude_owned_elsewhere,
         )
     from .tools.platforms import get_wishlist as _get_wishlist
-    return await _get_wishlist(platform, limit, offset)
+    return await _get_wishlist(platform, limit, offset, exclude_owned_elsewhere)
 
 
 @mcp.tool(title="Play History", annotations=READ_ONLY_TOOL)

@@ -74,7 +74,7 @@ EXPECTED_TOOLS = {
     "get_wishlist": {
         "params": {
             "platform", "with_prices", "max_price", "min_cut_pct", "refresh",
-            "preference_override_ratio", "limit", "offset",
+            "preference_override_ratio", "limit", "offset", "exclude_owned_elsewhere",
         },
         "required": set(),
     },

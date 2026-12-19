@@ -586,6 +586,64 @@ class PreferenceAwareDealsTests(ToolDBTestCase):
         self.assertNotIn(game_id, [d["game_id"] for d in result["deals"]])
         self.assertIn("Only Owned Priced", result["unpriced"])
 
+    async def _owned_elsewhere_deals(self, **kwargs):
+        """Laika (owned on switch2) and Rogue Legacy 2 (owned on ps5), both
+        Steam-wishlisted and priced, beside one game owned nowhere."""
+        ids = {}
+        for name, owned_on, appid in (
+            ("Laika: Aged Through Blood", "switch2", "71"),
+            ("Rogue Legacy 2", "ps5", "72"),
+            ("Owned Nowhere", None, "73"),
+        ):
+            gid = await seed_game(name)
+            if owned_on:
+                await add_platform(gid, owned_on, owned=1)
+            await _seed_wishlist(gid, "steam", store_identifier=appid)
+            await _seed_price(gid, "steam", "Steam", 2.99, currency="EUR")
+            ids[name] = gid
+        await _set_hw_pref(["steam"])
+        with patch("gamelib_mcp.tools.deals.fetch_steam_prices", AsyncMock()), \
+             patch("gamelib_mcp.tools.deals.fetch_search_prices", AsyncMock()), \
+             patch("gamelib_mcp.tools.deals.fetch_wishlist_prices", AsyncMock()), \
+             patch("gamelib_mcp.tools.deals.is_itad_configured", return_value=True):
+            return ids, await deals.get_wishlist_deals(**kwargs)
+
+    async def test_deal_reports_ownership_on_another_platform(self):
+        ids, result = await self._owned_elsewhere_deals()
+        by_id = {d["game_id"]: d for d in result["deals"]}
+
+        laika = by_id[ids["Laika: Aged Through Blood"]]
+        self.assertEqual(laika["owned_on"], ["switch2"])
+        self.assertTrue(laika["recommendation_reason"].endswith("already owned on switch2"))
+        rogue = by_id[ids["Rogue Legacy 2"]]
+        self.assertEqual(rogue["owned_on"], ["ps5"])
+        self.assertIn("already owned on ps5", rogue["recommendation_reason"])
+
+        clean = by_id[ids["Owned Nowhere"]]
+        self.assertEqual(clean["owned_on"], [])
+        self.assertNotIn("already owned", clean["recommendation_reason"])
+        self.assertNotIn("excluded_owned_elsewhere", result)
+
+    async def test_exclude_owned_elsewhere_drops_those_games(self):
+        ids, result = await self._owned_elsewhere_deals(exclude_owned_elsewhere=True)
+        self.assertEqual([d["game_id"] for d in result["deals"]], [ids["Owned Nowhere"]])
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["excluded_owned_elsewhere"], 2)
+        self.assertEqual(result["unpriced"], [])
+
+    async def test_exclude_owned_elsewhere_also_clears_unpriced(self):
+        gid = await seed_game("Unpriced But Owned")
+        await add_platform(gid, "xbox", owned=1)
+        await _seed_wishlist(gid, "steam", store_identifier="74")
+        with patch("gamelib_mcp.tools.deals.fetch_steam_prices", AsyncMock(return_value={})), \
+             patch("gamelib_mcp.tools.deals.fetch_search_prices", AsyncMock()), \
+             patch("gamelib_mcp.tools.deals.fetch_wishlist_prices", AsyncMock()), \
+             patch("gamelib_mcp.tools.deals.is_itad_configured", return_value=True):
+            kept = await deals.get_wishlist_deals()
+            dropped = await deals.get_wishlist_deals(exclude_owned_elsewhere=True)
+        self.assertIn("Unpriced But Owned", kept["unpriced"])
+        self.assertEqual(dropped["unpriced"], [])
+
     async def _seed_search_candidates(self, count: int) -> list[int]:
         """`count` steam-wishlisted games with a Switch release and no price —
         i.e. per-title DekuDeals search candidates."""

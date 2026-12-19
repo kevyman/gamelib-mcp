@@ -189,6 +189,7 @@ async def get_wishlist(
     platform: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    exclude_owned_elsewhere: bool = False,
 ) -> dict:
     """
     List wishlist items — games marked wanted but not necessarily owned.
@@ -200,6 +201,12 @@ async def get_wishlist(
     and add_game_to_platform both clear an entry once it's actually owned;
     True here is a transient diagnostic (ownership was just established and
     the next cleanup pass hasn't run yet), not a common case.
+
+    owned_on lists EVERY platform the game is owned on ([] when owned
+    nowhere) — the cross-platform view `owned` cannot give, since a game
+    wishlisted on Steam and owned on switch2 is `owned: false`.
+    exclude_owned_elsewhere=True drops rows whose game is owned on a platform
+    other than the one it is wishlisted on (total_matches counts what is left).
 
     Paginated: the wishlist grows without bound, so results are capped at
     `limit` (newest first). count is the page size, total_matches the true
@@ -220,6 +227,11 @@ async def get_wishlist(
     if resolved_platform:
         where += " AND w.platform = ?"
         params.append(resolved_platform)
+    if exclude_owned_elsewhere:
+        where += """ AND NOT EXISTS (
+            SELECT 1 FROM game_platforms ogp
+             WHERE ogp.game_id = w.game_id AND ogp.owned = 1 AND ogp.platform <> w.platform
+        )"""
 
     async with get_db() as db:
         total = await db.execute_fetchone(
@@ -232,7 +244,12 @@ async def get_wishlist(
                        EXISTS (
                            SELECT 1 FROM game_platforms gp
                            WHERE gp.game_id = w.game_id AND gp.platform = w.platform AND gp.owned = 1
-                       ) AS owned
+                       ) AS owned,
+                       (SELECT json_group_array(platform) FROM (
+                            SELECT DISTINCT ogp.platform FROM game_platforms ogp
+                             WHERE ogp.game_id = w.game_id AND ogp.owned = 1
+                             ORDER BY ogp.platform
+                        )) AS owned_on
                 FROM game_wishlist w
                 JOIN games g ON g.id = w.game_id
                 {where}
@@ -252,6 +269,7 @@ async def get_wishlist(
             "wishlisted_at": r["wishlisted_at"],
             "source": r["source"],
             "owned": bool(r["owned"]),
+            "owned_on": json.loads(r["owned_on"] or "[]"),
             "content_type": r["content_type"],
         }
         assessment = assessments.get(r["game_id"])
