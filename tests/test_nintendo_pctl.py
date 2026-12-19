@@ -243,3 +243,25 @@ class TestFetchDeviceFailures(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_consoles_is_an_empty_result(self):
         self.assertEqual(await self._fetch({}), [])
+
+
+class TestClassifyPctlError(unittest.TestCase):
+    """An HTTP failure is stale only on a 401; its body text never decides."""
+
+    def test_http_errors_classify_by_status(self):
+        from pynintendoauth.exceptions import (
+            HttpException,
+            InvalidSessionTokenException,
+        )
+
+        cases = [
+            (HttpException(401, "", "invalid_token"), "auth_stale"),
+            (InvalidSessionTokenException(400, "invalid_grant"), "auth_stale"),
+            (HttpException(400, "update_required"), "unexpected"),
+            (HttpException(503, "session token service unavailable"), "unexpected"),
+            (RuntimeError("login expired"), "auth_stale"),
+            (RuntimeError("boom"), "unexpected"),
+        ]
+        for exc, expected in cases:
+            with self.subTest(exc=str(exc)):
+                self.assertEqual(nintendo_pctl._classify_pctl_error(exc), expected)

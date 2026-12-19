@@ -73,8 +73,20 @@ def is_pctl_configured() -> bool:
     return _load_pctl_session_token() is not None
 
 
-def _classify_pctl_error(message: str) -> str:
-    lowered = message.lower()
+def _classify_pctl_error(exc: Exception) -> str:
+    """``auth_stale`` only when Nintendo rejected the sign-in itself.
+
+    An HTTP error is judged by its status, never its text: a 5xx or an
+    ``update_required`` body that happens to mention "session" or "token" is an
+    outage, and calling it stale would send the user to sign in again for nothing.
+    """
+    from pynintendoauth.exceptions import HttpException, InvalidSessionTokenException
+
+    if isinstance(exc, InvalidSessionTokenException):
+        return "auth_stale"
+    if isinstance(exc, HttpException):
+        return "auth_stale" if exc.status_code == 401 else "unexpected"
+    lowered = str(exc).lower()
     if any(
         token in lowered
         for token in ("auth", "expired", "session", "token", "login", "401", "invalidsession")
@@ -202,7 +214,7 @@ async def sync_nintendo_pctl() -> dict:
     try:
         rows = await fetch_pctl_play_summaries()
     except Exception as exc:
-        classification = _classify_pctl_error(str(exc))
+        classification = _classify_pctl_error(exc)
         logger.warning("Parental Controls playtime fetch failed: %s", exc)
         return {
             "added": 0,
