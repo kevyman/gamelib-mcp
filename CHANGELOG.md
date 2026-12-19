@@ -14,6 +14,12 @@ All notable changes to gamelib-mcp. The format follows
   `check_library` check `wishlist.owned_elsewhere` (a notice, suppressible)
   lists every such row; `wishlist.already_owned` is unchanged and still
   covers only the same-platform case.
+- Switch playtime sync works again after Nintendo retired the Parental
+  Controls endpoints the device listing used (the feed answered
+  `update_required` from 2026-12-13): pynintendoparental 2.7.1 → 2.7.2
+  (floor raised to 2.7.2), which moves to the v3 endpoints. A fetch in which
+  every console's daily summaries fail now fails the sync instead of
+  reporting a successful run that found no play.
 
 ### Changed
 - `bundle-evaluation` 2.0.0: quality leads, money confirms. Every unowned

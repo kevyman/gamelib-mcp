@@ -1035,7 +1035,7 @@ requires-dist = [
     { name = "lxml", specifier = ">=6.1.1" },
     { name = "psnawp", specifier = ">=2.1,<4.0" },
     { name = "pydantic", specifier = ">=2.13.4" },
-    { name = "pynintendoparental", specifier = ">=2.5.0" },
+    { name = "pynintendoparental", specifier = ">=2.7.2" },
     { name = "python-dotenv", specifier = ">=1.0" },
     { name = "rapidfuzz", specifier = ">=3.14.5" },
 ]
@@ -2292,14 +2292,14 @@ wheels = [
 
 [[package]]
 name = "pynintendoparental"
-version = "2.7.1"
+version = "2.7.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pynintendoauth" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/37/16/7132076e9cc1c3d0d197574123bddcecdb8fca89dab75a58436da4f93e8b/pynintendoparental-2.7.1.tar.gz", hash = "sha256:1f6f3499dcb5a9f700f97d6a14d2857735a938ecf762071d8f3359beac8f015f", size = 46942, upload-time = "2026-11-26T12:34:19.921Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/d1/50845e4eda588ba08c54a4fd77b1e44b59609479d2484c26aa194e75218f/pynintendoparental-2.7.2.tar.gz", hash = "sha256:ac4c274a83af50e0636eb249ecb54e702c39494622e0e66b8550bd351a49cb2d", size = 47635, upload-time = "2026-12-14T17:15:07.687Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e3/e5/cef797247c1324f714dfbebf666d9c8955e9116255f138e90b98bfe57afa/pynintendoparental-2.7.1-py3-none-any.whl", hash = "sha256:80e191f35a3386dec284dd01ca1afd306a2b2943808fd565e8e44f7d59b8cc3a", size = 33551, upload-time = "2026-11-26T12:34:19.068Z" },
+    { url = "https://files.pythonhosted.org/packages/59/83/c9f9aa0e72bcd0ace2eeaca429a51addecc73e75ba9813234a2caccfdfcd/pynintendoparental-2.7.2-py3-none-any.whl", hash = "sha256:30c6ff4c81b22876d2d08100617602f1e192306c80091ac14e67f547ceb63bde", size = 33692, upload-time = "2026-12-14T17:15:06.812Z" },
 ]
 
 [[package]]

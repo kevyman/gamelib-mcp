@@ -73,8 +73,20 @@ def is_pctl_configured() -> bool:
     return _load_pctl_session_token() is not None
 
 
-def _classify_pctl_error(message: str) -> str:
-    lowered = message.lower()
+def _classify_pctl_error(exc: Exception) -> str:
+    """``auth_stale`` only when Nintendo rejected the sign-in itself.
+
+    An HTTP error is judged by its status, never its text: a 5xx or an
+    ``update_required`` body that happens to mention "session" or "token" is an
+    outage, and calling it stale would send the user to sign in again for nothing.
+    """
+    from pynintendoauth.exceptions import HttpException, InvalidSessionTokenException
+
+    if isinstance(exc, InvalidSessionTokenException):
+        return "auth_stale"
+    if isinstance(exc, HttpException):
+        return "auth_stale" if exc.status_code == 401 else "unexpected"
+    lowered = str(exc).lower()
     if any(
         token in lowered
         for token in ("auth", "expired", "session", "token", "login", "401", "invalidsession")
@@ -151,16 +163,27 @@ async def fetch_pctl_play_summaries() -> list[dict]:
         await auth.async_complete_login(use_session_token=True)
         nintendo = await NintendoParental.create(auth)
 
-        for device in nintendo.devices.values():
+        devices = list(nintendo.devices.values())
+        last_error: Exception | None = None
+        failed = 0
+        for device in devices:
             device_id = str(device.device_id)
             try:
                 resp = await nintendo._api.async_get_device_daily_summaries(device_id)
             except Exception as exc:
                 logger.warning("PCTL daily summaries failed for device %s: %s", device_id, exc)
+                last_error = exc
+                failed += 1
                 continue
             data = resp.get("json", resp) if isinstance(resp, dict) else resp
             summaries = (data or {}).get("dailySummaries", []) if isinstance(data, dict) else []
             rows.extend(_extract_rows(device_id, summaries))
+
+        # One console failing is tolerated; every console failing is the feed
+        # being down (a retired endpoint, a rejected app version) and must not
+        # be reported as a successful sync that found no play.
+        if last_error is not None and failed == len(devices):
+            raise last_error
 
     return rows
 
@@ -191,7 +214,7 @@ async def sync_nintendo_pctl() -> dict:
     try:
         rows = await fetch_pctl_play_summaries()
     except Exception as exc:
-        classification = _classify_pctl_error(str(exc))
+        classification = _classify_pctl_error(exc)
         logger.warning("Parental Controls playtime fetch failed: %s", exc)
         return {
             "added": 0,
