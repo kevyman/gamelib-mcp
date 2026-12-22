@@ -464,6 +464,27 @@ class RealGateRequestTests(ToolDBTestCase):
         self.assertIs(payload, quotes.REVIEW_QUOTES_FETCH_FAILED)
 
 
+    async def test_a_steam_error_code_is_retried_then_a_failure(self) -> None:
+        # api.steampowered.com says "busy" with HTTP 200 and an empty response:
+        # reading that as "no reviews" would cache a miss for a day.
+        for code, attempts in (("10", 4), ("8", 1), ("42", None)):
+            with self.subTest(eresult=code):
+                seen: list[httpx.Request] = []
+
+                def handler(request, seen=seen, code=code):
+                    seen.append(request)
+                    return httpx.Response(200, headers={"x-eresult": code}, json={"response": {}})
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    with virtual_clock("gamelib_mcp.data.steam_store"):
+                        payload = await quotes.get_review_quotes(_APPID, client=client)
+                if attempts is None:  # no data for this app: an answer
+                    self.assertIsNone(payload)
+                else:
+                    self.assertIs(payload, quotes.REVIEW_QUOTES_FETCH_FAILED)
+                    self.assertEqual(len(seen), 2 * attempts)
+
+
 class ReviewSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_enrichment_summary_comes_from_the_same_endpoint(self) -> None:
         async def fake(client, url, *, params, timeout):

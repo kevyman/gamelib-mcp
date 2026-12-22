@@ -2808,6 +2808,19 @@ class EvaluationPackageTests(ToolDBTestCase):
             await record_assessment(game_id=game_id, verdict="skip")
         seed.assert_not_awaited()
 
+    async def test_tags_are_seeded_from_the_rows_own_appid(self):
+        # The caller's appid may be another game's; this one is a write.
+        game_id = await make_steam_game("Knows Its Appid", 444)
+        with (
+            self._media(None),
+            patch(
+                "gamelib_mcp.tools.assessment.seed_steam_tags",
+                AsyncMock(return_value=None),
+            ) as seed,
+        ):
+            await record_assessment(game_id=game_id, steam_appid=999, verdict="skip")
+        seed.assert_awaited_once_with(game_id, 444)
+
     async def test_a_tag_failure_costs_only_the_similar_row(self):
         with (
             self._media(),

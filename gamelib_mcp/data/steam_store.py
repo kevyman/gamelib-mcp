@@ -223,7 +223,33 @@ async def _sleep_before_retry(delay_seconds: float) -> None:
     await asyncio.sleep(delay_seconds)
 
 
+# api.steampowered.com reports its own failures as HTTP 200 with an empty
+# response and the outcome in this header (store.steampowered.com sends none).
+_ERESULT_OK = 1
+_ERESULT_NO_MATCH = 42  # an answer: Steam has no data for that app
+_ERESULT_RATE_LIMITED = 84
+# Busy, Timeout, ServiceUnavailable, RateLimitExceeded.
+_TRANSIENT_ERESULTS = frozenset({10, 16, 20, _ERESULT_RATE_LIMITED})
+
+
+class SteamResultError(Exception):
+    """A Steam Web API call that answered HTTP 200 with a failing x-eresult."""
+
+    def __init__(self, eresult: int) -> None:
+        super().__init__(f"Steam Web API answered x-eresult {eresult}")
+        self.eresult = eresult
+
+
+def raise_for_eresult(response: httpx.Response) -> None:
+    raw = response.headers.get("x-eresult", "").strip()
+    if raw.isdecimal() and int(raw) not in (_ERESULT_OK, _ERESULT_NO_MATCH):
+        raise SteamResultError(int(raw))
+
+
 def _should_retry(exc: Exception) -> bool:
+    if isinstance(exc, SteamResultError):
+        return exc.eresult in _TRANSIENT_ERESULTS
+
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code == 429 or 500 <= exc.response.status_code < 600
 
@@ -244,6 +270,7 @@ async def _steam_get_json_with_retry(
             async with _STEAM_REQUEST_GATE:
                 resp = await client.get(url, params=params, timeout=timeout)
             resp.raise_for_status()
+            raise_for_eresult(resp)
             return resp.json()
         except Exception as exc:
             last_error = exc
@@ -252,7 +279,10 @@ async def _steam_get_json_with_retry(
             # Park the whole gate on any 429, including the terminal one — an
             # exhausted call must not hand the next queued request an immediate
             # slot straight into the same quota outage.
-            if response is not None and response.status_code == 429:
+            rate_limited = (response is not None and response.status_code == 429) or (
+                isinstance(exc, SteamResultError) and exc.eresult == _ERESULT_RATE_LIMITED
+            )
+            if rate_limited:
                 _STEAM_REQUEST_GATE.penalize(delay_seconds)
 
             if attempt >= _STEAM_MAX_RETRIES or not _should_retry(exc):
@@ -272,8 +302,9 @@ async def fetch_app_reviews(
 ) -> dict[str, Any]:
     """One GetAppReviews call; the ``response`` object, raising on failure.
 
-    ``{}`` is a real answer — what Steam says for an app it has no review data
-    for (some delisted ones). There is no ``success`` field: anything without a
+    ``{}`` is a real answer — what Steam says (x-eresult 42) for an app it has
+    no review data for, some delisted ones included; its error codes raise
+    before this. There is no ``success`` field: anything without a
     ``response`` object is not this API answering, and raises.
     """
     payload = await _steam_get_json_with_retry(

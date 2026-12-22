@@ -9,6 +9,7 @@ all games, cached in the meta KV for 30 days). Both are keyless, and both live
 on api.steampowered.com, outside the store quota steam_store's gate protects.
 """
 
+import asyncio
 import json
 import logging
 from datetime import timedelta
@@ -19,6 +20,7 @@ import httpx
 from . import provider_health
 from .db import get_db, get_manual_overrides
 from .media import _FETCH_FAILED, _cached, _MediaFetchError
+from .steam_store import raise_for_eresult
 from .steamspy import TOP_N, _merge_tags
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ _REQUEST_TIMEOUT_SECONDS = 6
 async def _get_response(client: httpx.AsyncClient, url: str, params: dict[str, str]) -> dict:
     resp = await client.get(url, params=params, timeout=_REQUEST_TIMEOUT_SECONDS)
     resp.raise_for_status()
+    raise_for_eresult(resp)
     response = resp.json()["response"]
     if not isinstance(response, dict):
         raise ValueError(f"unexpected 'response' shape: {type(response).__name__}")
@@ -73,15 +76,17 @@ async def fetch_steam_tags(appid: int, client: httpx.AsyncClient | None = None) 
         "data_request": {"include_tag_count": TOP_N},
     }
     try:
-        response = await _get_response(
-            client, STORE_ITEMS_API, {"input_json": json.dumps(query)}
+        # Together, not in turn: a cold name list must reach its cache even
+        # when the caller's budget runs out on a slow connection.
+        response, names = await asyncio.gather(
+            _get_response(client, STORE_ITEMS_API, {"input_json": json.dumps(query)}),
+            _tag_names(client),
         )
         items = response.get("store_items") or []
         weighted = (items[0].get("tags") or []) if items else []
         if not weighted:
             provider_health.record_success("store")
             return []
-        names = await _tag_names(client)
         ranked = sorted(weighted, key=lambda t: -t.get("weight", 0))
         tags = [names[str(t["tagid"])] for t in ranked if str(t["tagid"]) in names]
     except Exception as exc:

@@ -2134,11 +2134,15 @@ async def _build_package(
         # before the card renders: the similar row below would have nothing to
         # reason from on exactly the games an evaluation is for.
         stored = (_parse_json(row["tags"]) if row else None) or []
-        if len(stored) >= SIMILAR_MIN_SOURCE_TAGS or not media_appid:
+        # The row's OWN appid (the effective chain), never media_appid: that one
+        # prefers what the caller passed, and this WRITES games.tags — another
+        # game's appid must not file its tags on a row that knows its own.
+        row_appid = row["steam_appid"] if row else None
+        if len(stored) >= SIMILAR_MIN_SOURCE_TAGS or not row_appid:
             return stored
         try:
             seeded = await asyncio.wait_for(
-                seed_steam_tags(game_id, int(media_appid)),
+                seed_steam_tags(game_id, int(row_appid)),
                 timeout=_PACKAGE_TAGS_TIMEOUT_SECONDS,
             )
         except Exception:

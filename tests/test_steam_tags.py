@@ -8,7 +8,7 @@ import httpx
 from conftest import ToolDBTestCase, seed_game
 
 from gamelib_mcp.data import db as db_module
-from gamelib_mcp.data import steam_tags
+from gamelib_mcp.data import provider_health, steam_tags
 
 _NAMES = [
     {"tagid": 1, "name": "Visual Novel"},
@@ -25,7 +25,8 @@ class _Steam:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if self.fail and self.fail in request.url.path:
-            return httpx.Response(500)
+            # How this API fails: HTTP 200, empty, the outcome in a header.
+            return httpx.Response(200, headers={"x-eresult": "10"}, json={"response": {}})
         if "GetTagList" in request.url.path:
             return httpx.Response(200, json={"response": {"tags": _NAMES}})
         item = {"appid": 7, "success": 1, **({"tags": self.tags} if self.tags else {})}
@@ -52,14 +53,19 @@ class FetchSteamTagsTests(ToolDBTestCase):
         # The id -> name list is one cached answer for every game.
         self.assertEqual(steam.count("GetTagList"), 1)
 
-    async def test_no_tags_is_an_answer_and_an_outage_is_not(self) -> None:
+    async def test_no_tags_is_an_answer(self) -> None:
         async with _Steam([]).client() as client:
             self.assertEqual(await steam_tags.fetch_steam_tags(7, client), [])
-        for method in ("GetItems", "GetTagList"):
+
+    async def test_an_outage_is_none_and_counted(self) -> None:
+        provider_health.reset()
+        # The tag list first: once it has been fetched, its cache covers for it.
+        for method in ("GetTagList", "GetItems"):
             with self.subTest(method=method):
                 steam = _Steam([{"tagid": 1, "weight": 1}], fail=method)
                 async with steam.client() as client:
                     self.assertIsNone(await steam_tags.fetch_steam_tags(7, client))
+        self.assertEqual(provider_health.failures("store"), 2)
 
 
 class SeedSteamTagsTests(ToolDBTestCase):
