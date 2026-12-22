@@ -36,6 +36,8 @@ All notable changes to gamelib-mcp. The format follows
   games as wanted; price is a sanity check and bundled-before a tiebreaker.
 
 ### Security
+- Upgraded docutils 0.22.4 → 0.23.2 (CVE-2026-144963, CVE-2026-144966), a
+  transitive dependency of fastmcp.
 - Upgraded eight locked dependencies with published advisories: fastmcp
   4.0.11 → 4.2.0 (floor raised to 4.1.2), authlib 1.9.5, aiohttp 3.14.5,
   joserfc 1.8.0, certifi, dnspython 2.9.2, opentelemetry-api 1.45.2 and
