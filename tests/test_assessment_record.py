@@ -25,6 +25,7 @@ from fastmcp.exceptions import ToolError
 from gamelib_mcp import main
 from gamelib_mcp.data import db as db_module
 from gamelib_mcp.data.steam_review_quotes import REVIEW_QUOTES_FETCH_FAILED
+from gamelib_mcp.data.steam_tags import seed_steam_tags
 from gamelib_mcp.tools import admin, assessment, deals, detail, detectors, platforms
 from gamelib_mcp.tools.assessment import (
     _ordinal_near_miss,
@@ -47,14 +48,20 @@ _MEDIA_PATCH = patch(
 _REVIEWS_PATCH = patch(
     "gamelib_mcp.tools.assessment.get_review_quotes", AsyncMock(return_value=None)
 )
+# And its third: Steam's community tags, for an untagged game with an appid.
+_TAGS_PATCH = patch(
+    "gamelib_mcp.tools.assessment.seed_steam_tags", AsyncMock(return_value=None)
+)
 
 
 def setUpModule():
     _MEDIA_PATCH.start()
     _REVIEWS_PATCH.start()
+    _TAGS_PATCH.start()
 
 
 def tearDownModule():
+    _TAGS_PATCH.stop()
     _REVIEWS_PATCH.stop()
     _MEDIA_PATCH.stop()
 
@@ -2769,6 +2776,50 @@ class EvaluationPackageTests(ToolDBTestCase):
         errors = result["package"]["errors"]
         self.assertIn(_IGDB_UNRESOLVED_NOTE, errors)
         self.assertIn(_SIMILAR_SKIPPED_NOTE, errors)
+
+    async def test_a_minted_candidate_gets_steam_tags_and_its_similar_row(self):
+        tags = ["visual novel", "mystery", "psychological horror", "story rich"]
+        await make_steam_game("Owned Neighbour", 111, tags=tags)
+        with (
+            self._media(None),
+            patch("gamelib_mcp.tools.assessment.seed_steam_tags", seed_steam_tags),
+            patch(
+                "gamelib_mcp.data.steam_tags.fetch_steam_tags",
+                AsyncMock(return_value=["Visual Novel", "Mystery",
+                                        "Psychological Horror", "Story Rich"]),
+            ) as fetch,
+        ):
+            result = await record_assessment(
+                name="Raging Loop", appid=648100, verdict="buy_now"
+            )
+        fetch.assert_awaited_once_with(648100)
+        package = result["package"]
+        self.assertNotIn(_SIMILAR_SKIPPED_NOTE, package["errors"])
+        self.assertEqual(
+            [i["name"] for i in package["similar"]["items"]], ["Owned Neighbour"]
+        )
+
+    async def test_a_game_with_enough_tags_is_not_refetched(self):
+        game_id = await make_steam_game("Tagged", 222, tags=["a", "b", "c"])
+        with (
+            self._media(None),
+            patch("gamelib_mcp.tools.assessment.seed_steam_tags", AsyncMock()) as seed,
+        ):
+            await record_assessment(game_id=game_id, verdict="skip")
+        seed.assert_not_awaited()
+
+    async def test_a_tag_failure_costs_only_the_similar_row(self):
+        with (
+            self._media(),
+            patch(
+                "gamelib_mcp.tools.assessment.seed_steam_tags",
+                AsyncMock(side_effect=RuntimeError("steam down")),
+            ),
+        ):
+            result = await record_assessment(name="Untagged", appid=333, verdict="skip")
+        package = result["package"]
+        self.assertIn(_SIMILAR_SKIPPED_NOTE, package["errors"])
+        self.assertEqual(package["media"], _MEDIA_PAYLOAD["media"])
 
     async def test_a_pre_release_candidate_owes_no_similar_note(self):
         # No community tags is the EXPECTED state of a game dated in the

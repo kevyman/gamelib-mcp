@@ -7,6 +7,13 @@ All notable changes to gamelib-mcp. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Evaluation cards show Steam player reviews again. Valve retired the store
+  `appreviews` endpoint (it redirects to the store homepage), so every fetch
+  failed; reviews now come from `IUserReviewsService/GetAppReviews`. The same
+  change restores the Steam review score on newly enriched games.
+- A first evaluation of an unowned Steam game finds its similar games in your
+  library: the game's community tags are fetched from Steam while the card is
+  built, instead of the card reporting "not enough tags yet".
 - The wishlist no longer hides that a game is already owned on another
   platform. `get_wishlist` reports `owned_on` on every item in both modes, a
   deal's `recommendation_reason` ends with "already owned on <platforms>",

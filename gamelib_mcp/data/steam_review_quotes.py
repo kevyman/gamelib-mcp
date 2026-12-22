@@ -8,8 +8,8 @@ BBCode is stripped, whitespace collapsed, the excerpt cut at a word boundary,
 and the author reduced to a profile link (never a name or persona).
 
 Two requests per game (one per side, concurrently, through the shared Steam
-request gate), ``filter=all`` — Steam's own helpfulness ranking, whose order
-is kept as given — over the last year. A side whose last-year page yields
+request gate), the Helpful filter — Steam's own ranking, whose order is kept
+as given — over the last year. A side whose last-year page yields
 fewer than ``REVIEW_QUOTES_PER_SIDE`` quotable reviews is topped up from ONE
 all-time page (at most two requests per side): the recent quotes keep their
 place first, and an all-time review already shown is skipped (same
@@ -18,7 +18,7 @@ namespace and version (``game_reviews:v1:<appid>``, 7 days), through
 data/media.py's ``_cached``: a failed refresh serves the stale copy and is
 never written down, a genuine "no reviews" is a 24h miss.
 
-The response shape is taken from Steam's appreviews documentation; every
+The response shape is IUserReviewsService/GetAppReviews'; every
 field is treated as optional and a wrong type degrades to null or a skipped
 review rather than an exception out of the parser.
 """
@@ -34,7 +34,13 @@ import httpx
 
 from . import provider_health
 from .media import _FETCH_FAILED, _cached, _MediaFetchError
-from .steam_store import REVIEWS_API, _steam_get_json_with_retry
+from .steam_store import (
+    REVIEW_FILTER_HELPFUL,
+    REVIEW_PURCHASE_TYPE_ALL,
+    REVIEW_TYPE_NEGATIVE,
+    REVIEW_TYPE_POSITIVE,
+    fetch_app_reviews,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,10 +61,9 @@ REVIEW_QUOTES_CACHE_TTL = timedelta(days=7)
 REVIEW_QUOTES_CACHE_VERSION = "v1"
 
 # Steam's helpfulness window: the last year first, then (only for a side that
-# came back with nothing quotable) all time — the value the store page itself
-# uses for "all time".
+# came back short) all time, which the API spells 0.
 _RECENT_DAY_RANGE = 365
-_ALL_TIME_DAY_RANGE = 9223372036854775807
+_ALL_TIME_DAY_RANGE = 0
 _REVIEWS_PER_PAGE = 20
 _REVIEW_REQUEST_TIMEOUT_SECONDS = 10
 
@@ -190,7 +195,7 @@ def _profile_url(author: dict, appid: int) -> str | None:
 
 
 def parse_review(entry: Any, *, appid: int, recommended: bool) -> dict | None:
-    """One appreviews entry as a quote item, or None when it does not qualify.
+    """One review entry as a quote item, or None when it does not qualify.
 
     Qualifying: ``voted_up`` is a bool matching the side asked for, and the
     cleaned text is at least ``REVIEW_MIN_CHARS`` long.
@@ -267,50 +272,34 @@ def qualifying_quotes(
 
 
 async def _request_side(
-    client: httpx.AsyncClient, appid: int, review_type: str, day_range: int
+    client: httpx.AsyncClient, appid: int, review_type: int, day_range: int
 ) -> list:
-    """One appreviews page for one side; the raw ``reviews`` list.
+    """One GetAppReviews page for one side; the raw ``reviews`` list.
 
-    Raises ``_MediaFetchError`` on a transport/HTTP failure or an answer that
-    is not Steam saying ``success: 1`` — never folded into "no reviews",
-    which ``_cached`` would remember for a day.
+    Raises ``_MediaFetchError`` on a transport/HTTP failure or an unexpected
+    shape — never folded into "no reviews", which ``_cached`` would remember
+    for a day.
     """
-    params: dict[str, int | str] = {
-        "json": 1,
-        "filter": "all",
-        "review_type": review_type,
-        "language": REVIEW_LANGUAGE,
-        "purchase_type": "all",
-        "day_range": day_range,
-        "num_per_page": _REVIEWS_PER_PAGE,
-    }
+    side = "positive" if review_type == REVIEW_TYPE_POSITIVE else "negative"
     try:
-        payload = await _steam_get_json_with_retry(
+        response = await fetch_app_reviews(
             client,
-            REVIEWS_API.format(appid=appid),
-            params=params,
+            appid,
             timeout=_REVIEW_REQUEST_TIMEOUT_SECONDS,
+            filter=REVIEW_FILTER_HELPFUL,
+            review_type=review_type,
+            languages=[REVIEW_LANGUAGE],
+            purchase_type=REVIEW_PURCHASE_TYPE_ALL,
+            day_range=day_range,
+            num_per_page=_REVIEWS_PER_PAGE,
         )
+        # The key is absent, not empty, when nothing matches.
+        reviews = response.get("reviews")
+        if reviews is not None and not isinstance(reviews, list):
+            raise ValueError(f"unexpected 'reviews' shape: {type(reviews).__name__}")
     except Exception as exc:
         provider_health.record_failure("store", exc)
-        raise _MediaFetchError(
-            f"steam appreviews ({review_type}) failed for {appid}: {exc}"
-        ) from exc
-    if not isinstance(payload, dict) or payload.get("success") != 1:
-        detail = (
-            f"steam appreviews ({review_type}) answered without success for "
-            f"{appid}: {type(payload).__name__}"
-            + (f" success={payload.get('success')!r}" if isinstance(payload, dict) else "")
-        )
-        provider_health.record_failure("store", detail)
-        raise _MediaFetchError(detail)
-    reviews = payload.get("reviews")
-    if reviews is not None and not isinstance(reviews, list):
-        detail = (
-            f"unexpected appreviews 'reviews' shape for {appid}: {type(reviews).__name__}"
-        )
-        provider_health.record_failure("store", detail)
-        raise _MediaFetchError(detail)
+        raise _MediaFetchError(f"steam reviews ({side}) failed for {appid}: {exc}") from exc
     provider_health.record_success("store")
     return reviews or []
 
@@ -318,7 +307,7 @@ async def _request_side(
 async def _fetch_side(
     client: httpx.AsyncClient, appid: int, *, recommended: bool
 ) -> list[dict]:
-    review_type = "positive" if recommended else "negative"
+    review_type = REVIEW_TYPE_POSITIVE if recommended else REVIEW_TYPE_NEGATIVE
     seen_ids: set[str] = set()
     reviews = await _request_side(client, appid, review_type, _RECENT_DAY_RANGE)
     quotes = qualifying_quotes(
@@ -356,7 +345,7 @@ async def _fetch_review_quotes(
         if isinstance(result, BaseException):
             if isinstance(result, _MediaFetchError):
                 raise result
-            raise _MediaFetchError(f"steam appreviews failed for {appid}: {result}") from result
+            raise _MediaFetchError(f"steam reviews failed for {appid}: {result}") from result
     positive, negative = results
     if not positive and not negative:
         return None
