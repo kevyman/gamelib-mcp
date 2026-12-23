@@ -1,6 +1,7 @@
 """data/steam_tags.py — Steam community tags by appid, for rows nobody owns."""
 
 import json
+import sqlite3
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -89,6 +90,39 @@ class SeedSteamTagsTests(ToolDBTestCase):
         await db_module.apply_manual_game_fields(game_id, {"tags": json.dumps(["mine"])})
         with self._fetched(["Visual Novel"]):
             self.assertIsNone(await steam_tags.seed_steam_tags(game_id, 7))
+        self.assertEqual(await self._tags(game_id), ["mine"])
+
+    async def test_an_edit_racing_the_seed_is_never_lost(self) -> None:
+        # update_game committing between the override check and the write.
+        game_id = await seed_game("Raced")
+        pinned = json.dumps(["mine"])
+        committed: list[bool] = []
+
+        async def edit() -> None:
+            async with db_module.get_db() as db:
+                await db.execute("PRAGMA busy_timeout = 0")
+                await db.execute(
+                    "UPDATE games SET tags = ?, manual_overrides = ? WHERE id = ?",
+                    (pinned, json.dumps(["tags"]), game_id),
+                )
+                await db.commit()
+
+        async def check_then_race(db, gid):
+            overrides = await db_module.get_manual_overrides(db, gid)
+            try:
+                await edit()
+                committed.append(True)
+            except sqlite3.OperationalError:  # the seed holds the write lock
+                committed.append(False)
+            return overrides
+
+        with (
+            self._fetched(["Visual Novel"]),
+            patch.object(steam_tags, "get_manual_overrides", check_then_race),
+        ):
+            await steam_tags.seed_steam_tags(game_id, 7)
+        if not committed[0]:
+            await edit()  # it waited its turn, as busy_timeout makes it do
         self.assertEqual(await self._tags(game_id), ["mine"])
 
     async def test_nothing_fetched_writes_nothing(self) -> None:

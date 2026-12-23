@@ -108,6 +108,9 @@ async def seed_steam_tags(game_id: int, appid: int) -> list[str] | None:
     if not steam_tags:
         return None
     async with get_db() as db:
+        # The write lock BEFORE the reads: an update_game committing between the
+        # override check and the write below would otherwise be overwritten.
+        await db.execute("BEGIN IMMEDIATE")
         if "tags" in await get_manual_overrides(db, game_id):
             return None
         row = await db.execute_fetchone("SELECT tags FROM games WHERE id = ?", (game_id,))
