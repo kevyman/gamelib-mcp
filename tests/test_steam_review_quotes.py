@@ -2,7 +2,7 @@
 
 No real HTTP: the fetch tests patch ``_steam_get_json_with_retry`` (the one
 request seam, bypassing the shared gate) with a fake keyed on the request's
-params, and one test drives the real gate through an httpx.MockTransport
+query, and others drive the real gate through an httpx.MockTransport
 under a virtual clock to pin the URL and query. The meta-KV cache is real —
 the caching tests are about it — so those run on the shared temp-DB harness.
 """
@@ -11,17 +11,19 @@ import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from conftest import ToolDBTestCase, virtual_clock
 
-from gamelib_mcp.data import provider_health
+from gamelib_mcp.data import provider_health, steam_store
 from gamelib_mcp.data import steam_review_quotes as quotes
 from gamelib_mcp.data.db import get_meta, set_meta
 
 _APPID = 1145350
-_ALL_TIME = 9223372036854775807
+_ALL_TIME = 0  # GetAppReviews: no limit
+_SIDES = {1: "positive", 2: "negative"}
+_URL = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/"
 _LONG = (
     "A tight, generous action game whose every run teaches you something new; "
     "the writing is sharp and the music carries the late game beautifully."
@@ -37,7 +39,7 @@ def _review(text: str = _LONG, *, voted_up: bool = True, **extra: Any) -> dict:
         "timestamp_created": 1710374400,  # 2024-03-14
         "voted_up": voted_up,
         "votes_up": 1234,
-        "weighted_vote_score": "0.9",
+        "weighted_vote_score": 0.9,
         "steam_purchase": True,
         "received_for_free": False,
         "written_during_early_access": False,
@@ -253,32 +255,43 @@ class ParseReviewTests(unittest.TestCase):
 
 
 class _FakeSteam:
-    """Answers each appreviews request by (review_type, day_range)."""
+    """Answers each GetAppReviews request by (side, day_range)."""
 
     def __init__(self, answers: dict[tuple[str, int], Any]) -> None:
         self.answers = answers
         self.calls: list[tuple[str, dict]] = []
 
     async def __call__(self, client, url, *, params, timeout):
-        self.calls.append((url, dict(params)))
-        answer = self.answers.get((params["review_type"], params["day_range"]))
+        self.assert_only_input_json(params)
+        query = json.loads(params["input_json"])
+        self.calls.append((url, query))
+        answer = self.answers.get((_SIDES[query["review_type"]], query["day_range"]))
         if isinstance(answer, Exception):
             raise answer
         if answer is None:
-            return {"success": 1, "query_summary": {"num_reviews": 0}, "reviews": []}
+            # What Steam sends when nothing matches: no "reviews" key at all.
+            return {"response": {"query_summary": {"num_reviews": 0}, "cursor": "*"}}
         return answer
 
+    @staticmethod
+    def assert_only_input_json(params: dict) -> None:
+        assert set(params) == {"input_json"}, params
+
     def sides(self) -> list[tuple[str, int]]:
-        return sorted((p["review_type"], p["day_range"]) for _, p in self.calls)
+        return sorted((_SIDES[q["review_type"]], q["day_range"]) for _, q in self.calls)
 
 
 def _ok(*reviews: dict) -> dict:
-    return {"success": 1, "query_summary": {"num_reviews": len(reviews)}, "reviews": list(reviews)}
+    return {
+        "response": {
+            "query_summary": {"num_reviews": len(reviews)}, "reviews": list(reviews),
+        }
+    }
 
 
 class GetReviewQuotesTests(ToolDBTestCase):
     def _steam(self, fake: _FakeSteam):
-        return patch.object(quotes, "_steam_get_json_with_retry", new=fake)
+        return patch.object(steam_store, "_steam_get_json_with_retry", new=fake)
 
     async def test_both_sides_come_back_as_the_payload(self) -> None:
         fake = _FakeSteam({
@@ -296,10 +309,10 @@ class GetReviewQuotesTests(ToolDBTestCase):
         # a full side needs exactly one request, with the documented query
         self.assertEqual(fake.sides(), [("negative", 365), ("positive", 365)])
         url, params = fake.calls[0]
-        self.assertEqual(url, f"https://store.steampowered.com/appreviews/{_APPID}")
+        self.assertEqual(url, _URL)
         self.assertEqual(
             {k: v for k, v in params.items() if k not in ("review_type",)},
-            {"json": 1, "filter": "all", "language": "english", "purchase_type": "all",
+            {"appid": _APPID, "filter": 0, "languages": ["english"], "purchase_type": 1,
              "day_range": 365, "num_per_page": 20},
         )
 
@@ -321,7 +334,7 @@ class GetReviewQuotesTests(ToolDBTestCase):
         with self._steam(fake):
             payload = await quotes.get_review_quotes(_APPID)
         self.assertEqual(fake.sides(), [
-            ("negative", 365), ("negative", _ALL_TIME), ("positive", 365),
+            ("negative", _ALL_TIME), ("negative", 365), ("positive", 365),
         ])
         self.assertEqual([q["text"] for q in payload["negative"]],
                          [_LONG + " recent", _LONG + " old"])
@@ -362,8 +375,16 @@ class GetReviewQuotesTests(ToolDBTestCase):
         self.assertIsNone(await get_meta(f"game_reviews:v1:{_APPID}"))
         self.assertGreater(provider_health.failures("store"), before)
 
-    async def test_success_other_than_one_is_a_failure_not_a_miss(self) -> None:
-        for answer in ({"success": 2}, {"success": 1, "reviews": "nope"}, ["not", "a", "dict"]):
+    async def test_an_app_steam_has_no_review_data_for_is_a_miss(self) -> None:
+        # Some delisted apps answer 200 with a bare {"response": {}}.
+        empty: dict = {"response": {}}
+        with self._steam(_FakeSteam({
+            (side, days): empty for side in ("positive", "negative") for days in (365, _ALL_TIME)
+        })):
+            self.assertIsNone(await quotes.get_review_quotes(_APPID))
+
+    async def test_an_unexpected_shape_is_a_failure_not_a_miss(self) -> None:
+        for answer in ({"success": 2}, {"response": {"reviews": "nope"}}, ["not", "a", "dict"]):
             with self.subTest(answer=answer):
                 fake = _FakeSteam({("positive", 365): answer})
                 with self._steam(fake):
@@ -407,12 +428,12 @@ class GetReviewQuotesTests(ToolDBTestCase):
 
 
 class RealGateRequestTests(ToolDBTestCase):
-    async def test_the_request_goes_through_the_steam_gate_to_appreviews(self) -> None:
+    async def test_the_request_goes_through_the_steam_gate_to_get_app_reviews(self) -> None:
         seen: list[httpx.Request] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            up = request.url.params["review_type"] == "positive"
+            up = json.loads(request.url.params["input_json"])["review_type"] == 1
             body = _ok(_review(_LONG + " one", voted_up=up, recommendationid="1"),
                        _review(_LONG + " two", voted_up=up, recommendationid="2"))
             return httpx.Response(200, json=body)
@@ -427,11 +448,61 @@ class RealGateRequestTests(ToolDBTestCase):
         self.assertEqual(len(payload["negative"]), 2)
         self.assertEqual(len(seen), 2)
         for request in seen:
-            self.assertEqual(request.url.host, "store.steampowered.com")
-            self.assertEqual(request.url.path, f"/appreviews/{_APPID}")
-            self.assertEqual(request.url.params["filter"], "all")
-            self.assertEqual(request.url.params["language"], "english")
-            self.assertEqual(request.url.params["num_per_page"], "20")
+            self.assertEqual(str(request.url.copy_with(query=None)), _URL)
+            query = json.loads(request.url.params["input_json"])
+            self.assertEqual(query["appid"], _APPID)
+            self.assertEqual(query["languages"], ["english"])
+
+    async def test_a_redirect_is_a_failure_never_an_empty_answer(self) -> None:
+        # How the retired store endpoint died: a 302 to the store homepage.
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "https://store.steampowered.com/"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with virtual_clock("gamelib_mcp.data.steam_store"):
+                payload = await quotes.get_review_quotes(_APPID, client=client)
+        self.assertIs(payload, quotes.REVIEW_QUOTES_FETCH_FAILED)
+
+
+    async def test_a_steam_error_code_is_retried_then_a_failure(self) -> None:
+        # api.steampowered.com says "busy" with HTTP 200 and an empty response:
+        # reading that as "no reviews" would cache a miss for a day.
+        for code, attempts in (("10", 4), ("8", 1), ("42", None)):
+            with self.subTest(eresult=code):
+                seen: list[httpx.Request] = []
+
+                def handler(request, seen=seen, code=code):
+                    seen.append(request)
+                    return httpx.Response(200, headers={"x-eresult": code}, json={"response": {}})
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    with virtual_clock("gamelib_mcp.data.steam_store"):
+                        payload = await quotes.get_review_quotes(_APPID, client=client)
+                if attempts is None:  # no data for this app: an answer
+                    self.assertIsNone(payload)
+                else:
+                    self.assertIs(payload, quotes.REVIEW_QUOTES_FETCH_FAILED)
+                    self.assertEqual(len(seen), 2 * attempts)
+
+
+class ReviewSummaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_enrichment_summary_comes_from_the_same_endpoint(self) -> None:
+        async def fake(client, url, *, params, timeout):
+            if url != _URL:
+                return {str(_APPID): {"success": True, "data": {"name": "Game"}}}
+            self.assertEqual(
+                json.loads(params["input_json"]),
+                {"appid": _APPID, "languages": ["all"], "purchase_type": 1, "num_per_page": 1},
+            )
+            return {"response": {"query_summary": {
+                "num_reviews": 1, "review_score": 9,
+                "review_score_desc": "Overwhelmingly Positive",
+            }}}
+
+        with patch.object(steam_store, "_steam_get_json_with_retry", new=fake):
+            _, summary = await steam_store._fetch_all(_APPID, client=AsyncMock())
+        self.assertEqual(summary["review_score"], 9)
+        self.assertEqual(summary["review_score_desc"], "Overwhelmingly Positive")
 
 
 if __name__ == "__main__":

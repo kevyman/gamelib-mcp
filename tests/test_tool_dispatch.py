@@ -29,14 +29,20 @@ _MEDIA_PATCH = patch(
 _REVIEWS_PATCH = patch(
     "gamelib_mcp.tools.assessment.get_review_quotes", AsyncMock(return_value=None)
 )
+# And its third: Steam's community tags, for an untagged game with an appid.
+_TAGS_PATCH = patch(
+    "gamelib_mcp.tools.assessment.seed_steam_tags", AsyncMock(return_value=None)
+)
 
 
 def setUpModule():
     _MEDIA_PATCH.start()
     _REVIEWS_PATCH.start()
+    _TAGS_PATCH.start()
 
 
 def tearDownModule():
+    _TAGS_PATCH.stop()
     _REVIEWS_PATCH.stop()
     _MEDIA_PATCH.stop()
 

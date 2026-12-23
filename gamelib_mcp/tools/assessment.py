@@ -44,6 +44,7 @@ from ..data.steam_review_quotes import (
     REVIEW_QUOTES_PER_SIDE,
     get_review_quotes,
 )
+from ..data.steam_tags import seed_steam_tags
 from ..data.tag_synonyms import canonical_tag
 from ..data.title_normalization import normalize_search_text
 from ..utils import _parse_json
@@ -1788,6 +1789,9 @@ _PACKAGE_MEDIA_TIMEOUT_SECONDS = 8
 # after a slow media fetch; 8 + 1 stays inside PACKAGE_TIMEOUT_SECONDS).
 _PACKAGE_REVIEWS_TIMEOUT_SECONDS = 8
 _PACKAGE_REVIEWS_FLOOR_SECONDS = 1
+# Steam's community tags for a row that has too few, fetched beside the two
+# steps above: a different host, so it never waits on their request gate.
+_PACKAGE_TAGS_TIMEOUT_SECONDS = 8
 PACKAGE_PAST_CAP = 5
 # The similar-in-library block (its caps, its scoring, its query) lives with
 # the row it builds (tools/game_media.py): the same row renders on the detail
@@ -2125,20 +2129,47 @@ async def _build_package(
             return None
         return _player_reviews_block(payload)
 
+    async def fetch_tags() -> list[str]:
+        # A freshly minted candidate has no tags, and nothing else fetches them
+        # before the card renders: the similar row below would have nothing to
+        # reason from on exactly the games an evaluation is for.
+        stored = (_parse_json(row["tags"]) if row else None) or []
+        # The row's OWN appid (the effective chain), never media_appid: that one
+        # prefers what the caller passed, and this WRITES games.tags — another
+        # game's appid must not file its tags on a row that knows its own.
+        row_appid = row["steam_appid"] if row else None
+        if len(stored) >= SIMILAR_MIN_SOURCE_TAGS or not row_appid:
+            return stored
+        try:
+            seeded = await asyncio.wait_for(
+                seed_steam_tags(game_id, int(row_appid)),
+                timeout=_PACKAGE_TAGS_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.warning("Package tag fetch failed for game %s", game_id, exc_info=True)
+            return stored
+        return seeded or stored
+
     # Media first, reviews second, each with its own try/except so one failing
     # never costs the other. NOT concurrent: both go through the one Steam
     # request gate (one in flight, paced), and the review requests queued
     # ahead of appdetails would spend the media budget waiting — costing the
     # trailer, which a card needs more than the quotes.
-    loop = asyncio.get_running_loop()
-    media_started = loop.time()
-    media_payload = await fetch_media()
-    media_left = _PACKAGE_MEDIA_TIMEOUT_SECONDS - (loop.time() - media_started)
-    player_reviews = await fetch_reviews(
-        min(
-            _PACKAGE_REVIEWS_TIMEOUT_SECONDS,
-            max(media_left, _PACKAGE_REVIEWS_FLOOR_SECONDS),
+    async def fetch_media_then_reviews() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        loop = asyncio.get_running_loop()
+        media_started = loop.time()
+        media = await fetch_media()
+        media_left = _PACKAGE_MEDIA_TIMEOUT_SECONDS - (loop.time() - media_started)
+        reviews = await fetch_reviews(
+            min(
+                _PACKAGE_REVIEWS_TIMEOUT_SECONDS,
+                max(media_left, _PACKAGE_REVIEWS_FLOOR_SECONDS),
+            )
         )
+        return media, reviews
+
+    (media_payload, player_reviews), source_tags = await asyncio.gather(
+        fetch_media_then_reviews(), fetch_tags()
     )
 
     # The media and pedigree blocks are the neutral game representation
@@ -2161,8 +2192,8 @@ async def _build_package(
     )
 
     # The similar row is the library's own tag similarity, not a provider
-    # answer: one DB query, outside the media budget, so a dead IGDB costs the
-    # trailer and never the neighbours.
+    # answer: one DB query (over the tags seeded just above), outside the media
+    # budget, so a dead IGDB costs the trailer and never the neighbours.
     similar_failed = False
     try:
         similar_block = await similar_in_library(game_id)
@@ -2195,13 +2226,12 @@ async def _build_package(
         similar_block is None
         and not similar_failed
         and not _is_unreleased(row["release_date"] if row else None)
+        and len(source_tags) < SIMILAR_MIN_SOURCE_TAGS
     ):
-        source_tags = _parse_json(row["tags"]) if row else None
-        if len(source_tags or []) < SIMILAR_MIN_SOURCE_TAGS:
-            errors.append(
-                f"similar: skipped — fewer than {SIMILAR_MIN_SOURCE_TAGS} tags "
-                "on this row (not enriched yet)"
-            )
+        errors.append(
+            f"similar: skipped — fewer than {SIMILAR_MIN_SOURCE_TAGS} tags "
+            "on this row (not enriched yet)"
+        )
 
     # The card's "Store page" link. The one effective-appid chain (identifier
     # row → Steam wishlist store_identifier → newest assessment) is already in

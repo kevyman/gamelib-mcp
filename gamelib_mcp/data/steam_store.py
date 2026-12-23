@@ -35,7 +35,14 @@ logger = logging.getLogger(__name__)
 
 STORE_CACHE_DAYS = 7
 STORE_API = "https://store.steampowered.com/api/appdetails"
-REVIEWS_API = "https://store.steampowered.com/appreviews/{appid}"
+# The documented successor of store.steampowered.com/appreviews/<appid>, which
+# Valve deprecated and which now redirects every request to the store homepage.
+# Keyless; parameters travel as one input_json object and are enums (below).
+REVIEWS_API = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/"
+REVIEW_FILTER_HELPFUL = 0
+REVIEW_TYPE_POSITIVE = 1
+REVIEW_TYPE_NEGATIVE = 2
+REVIEW_PURCHASE_TYPE_ALL = 1
 # Steam meters these endpoints against a ~5-minute quota (roughly 200 requests
 # per window), not a per-second rate. Pacing alone cannot respect a windowed
 # quota: a steady 1 req/s is 300 per window, so every window used to run ~200
@@ -216,7 +223,33 @@ async def _sleep_before_retry(delay_seconds: float) -> None:
     await asyncio.sleep(delay_seconds)
 
 
+# api.steampowered.com reports its own failures as HTTP 200 with an empty
+# response and the outcome in this header (store.steampowered.com sends none).
+_ERESULT_OK = 1
+_ERESULT_NO_MATCH = 42  # an answer: Steam has no data for that app
+_ERESULT_RATE_LIMITED = 84
+# Busy, Timeout, ServiceUnavailable, RateLimitExceeded.
+_TRANSIENT_ERESULTS = frozenset({10, 16, 20, _ERESULT_RATE_LIMITED})
+
+
+class SteamResultError(Exception):
+    """A Steam Web API call that answered HTTP 200 with a failing x-eresult."""
+
+    def __init__(self, eresult: int) -> None:
+        super().__init__(f"Steam Web API answered x-eresult {eresult}")
+        self.eresult = eresult
+
+
+def raise_for_eresult(response: httpx.Response) -> None:
+    raw = response.headers.get("x-eresult", "").strip()
+    if raw.isdecimal() and int(raw) not in (_ERESULT_OK, _ERESULT_NO_MATCH):
+        raise SteamResultError(int(raw))
+
+
 def _should_retry(exc: Exception) -> bool:
+    if isinstance(exc, SteamResultError):
+        return exc.eresult in _TRANSIENT_ERESULTS
+
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code == 429 or 500 <= exc.response.status_code < 600
 
@@ -237,6 +270,7 @@ async def _steam_get_json_with_retry(
             async with _STEAM_REQUEST_GATE:
                 resp = await client.get(url, params=params, timeout=timeout)
             resp.raise_for_status()
+            raise_for_eresult(resp)
             return resp.json()
         except Exception as exc:
             last_error = exc
@@ -245,7 +279,10 @@ async def _steam_get_json_with_retry(
             # Park the whole gate on any 429, including the terminal one — an
             # exhausted call must not hand the next queued request an immediate
             # slot straight into the same quota outage.
-            if response is not None and response.status_code == 429:
+            rate_limited = (response is not None and response.status_code == 429) or (
+                isinstance(exc, SteamResultError) and exc.eresult == _ERESULT_RATE_LIMITED
+            )
+            if rate_limited:
                 _STEAM_REQUEST_GATE.penalize(delay_seconds)
 
             if attempt >= _STEAM_MAX_RETRIES or not _should_retry(exc):
@@ -258,6 +295,28 @@ async def _steam_get_json_with_retry(
         raise last_error
 
     return {}
+
+
+async def fetch_app_reviews(
+    client: httpx.AsyncClient, appid: int, *, timeout: int = 10, **query: Any
+) -> dict[str, Any]:
+    """One GetAppReviews call; the ``response`` object, raising on failure.
+
+    ``{}`` is a real answer — what Steam says (x-eresult 42) for an app it has
+    no review data for, some delisted ones included; its error codes raise
+    before this. There is no ``success`` field: anything without a
+    ``response`` object is not this API answering, and raises.
+    """
+    payload = await _steam_get_json_with_retry(
+        client,
+        REVIEWS_API,
+        params={"input_json": json.dumps({"appid": appid, **query})},
+        timeout=timeout,
+    )
+    response = payload.get("response") if isinstance(payload, dict) else None
+    if not isinstance(response, dict):
+        raise ValueError(f"GetAppReviews answered without a response object for {appid}")
+    return response
 
 
 async def fetch_app_name(appid: int, client: httpx.AsyncClient | None = None) -> str | None:
@@ -498,19 +557,21 @@ async def fetch_store_appdetails(
 
 
 async def _fetch_all(appid: int, client: httpx.AsyncClient | None = None) -> tuple[dict | None, dict]:
-    """Fetch appdetails and appreviews concurrently. Returns (store_data, review_summary)."""
+    """Fetch appdetails and the review summary concurrently. Returns (store_data, review_summary)."""
     async def fetch_store(active_client: httpx.AsyncClient) -> dict | None:
         return await fetch_store_appdetails(appid, client=active_client)
 
     async def fetch_reviews(active_client: httpx.AsyncClient) -> dict:
         try:
-            payload = await _steam_get_json_with_retry(
+            # The score fields come only with an unfiltered first page.
+            response = await fetch_app_reviews(
                 active_client,
-                REVIEWS_API.format(appid=appid),
-                params={"json": 1, "language": "all", "purchase_type": "all"},
-                timeout=10,
+                appid,
+                languages=["all"],
+                purchase_type=REVIEW_PURCHASE_TYPE_ALL,
+                num_per_page=1,
             )
-            return payload.get("query_summary", {})
+            return response.get("query_summary") or {}
         except Exception as exc:
             # Same provider, same swallow: a reviews-endpoint outage must not
             # read as "processed" just because appdetails answered.
@@ -523,7 +584,7 @@ async def _fetch_all(appid: int, client: httpx.AsyncClient | None = None) -> tup
         return store_data, review_summary
 
     # The looser of the two per-request timeouts these calls pass (appdetails
-    # 15s, appreviews 10s), so the client default never binds tighter than a
+    # 15s, reviews 10s), so the client default never binds tighter than a
     # request that states its own.
     async with httpx.AsyncClient(timeout=15) as owned_client:
         store_data, review_summary = await asyncio.gather(

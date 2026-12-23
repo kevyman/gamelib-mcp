@@ -7,6 +7,13 @@ All notable changes to gamelib-mcp. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Evaluation cards show Steam player reviews again. Valve retired the store
+  `appreviews` endpoint (it redirects to the store homepage), so every fetch
+  failed; reviews now come from `IUserReviewsService/GetAppReviews`. The same
+  change restores the Steam review score on newly enriched games.
+- A first evaluation of an unowned Steam game finds its similar games in your
+  library: the game's community tags are fetched from Steam while the card is
+  built, instead of the card reporting "not enough tags yet".
 - The wishlist no longer hides that a game is already owned on another
   platform. `get_wishlist` reports `owned_on` on every item in both modes, a
   deal's `recommendation_reason` ends with "already owned on <platforms>",
@@ -29,6 +36,8 @@ All notable changes to gamelib-mcp. The format follows
   games as wanted; price is a sanity check and bundled-before a tiebreaker.
 
 ### Security
+- Upgraded docutils 0.22.4 → 0.23.2 (CVE-2026-144963, CVE-2026-144966), a
+  transitive dependency of fastmcp.
 - Upgraded eight locked dependencies with published advisories: fastmcp
   4.0.11 → 4.2.0 (floor raised to 4.1.2), authlib 1.9.5, aiohttp 3.14.5,
   joserfc 1.8.0, certifi, dnspython 2.9.2, opentelemetry-api 1.45.2 and

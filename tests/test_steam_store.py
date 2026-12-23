@@ -395,13 +395,13 @@ if __name__ == "__main__":
 
 class StoreReviewsHealthTests(unittest.IsolatedAsyncioTestCase):
     async def test_reviews_request_failure_is_recorded_even_when_appdetails_succeeds(self) -> None:
-        # _fetch_all runs appdetails and appreviews concurrently and swallows a
+        # _fetch_all runs appdetails and the reviews call concurrently and swallows a
         # reviews failure into {}; the Store batch would otherwise count the
         # row as processed through a reviews-endpoint outage.
         provider_health.reset()
 
         async def fake_get_json(client, url, **kwargs):
-            if "appreviews" in url:
+            if url == steam_store.REVIEWS_API:
                 raise httpx.ConnectError("reviews down", request=httpx.Request("GET", url))
             return {"1": {"success": True, "data": {"name": "Game"}}}
 
