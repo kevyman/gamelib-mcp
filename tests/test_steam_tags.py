@@ -1,5 +1,6 @@
 """data/steam_tags.py — Steam community tags by appid, for rows nobody owns."""
 
+import asyncio
 import json
 import sqlite3
 from typing import Any
@@ -67,6 +68,26 @@ class FetchSteamTagsTests(ToolDBTestCase):
                 async with steam.client() as client:
                     self.assertIsNone(await steam_tags.fetch_steam_tags(7, client))
         self.assertEqual(provider_health.failures("store"), 2)
+
+
+    async def test_a_failed_item_lookup_leaves_nothing_running(self) -> None:
+        # The name-list fetch beside it must finish inside the call: left
+        # running, it outlives the caller (and, in tests, the event loop).
+        steam = _Steam([{"tagid": 1, "weight": 1}], fail="GetItems")
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if "GetTagList" in request.url.path:
+                for _ in range(20):  # still in flight when GetItems has failed
+                    await asyncio.sleep(0)
+            return steam(request)
+
+        before = asyncio.all_tasks()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            self.assertIsNone(await steam_tags.fetch_steam_tags(7, client))
+            leftover = asyncio.all_tasks() - before
+            await asyncio.gather(*leftover, return_exceptions=True)
+        self.assertEqual(leftover, set())
+        self.assertIsNotNone(await db_module.get_meta(steam_tags._TAG_NAMES_CACHE_KEY))
 
 
 class SeedSteamTagsTests(ToolDBTestCase):

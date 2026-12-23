@@ -13,7 +13,7 @@ import asyncio
 import json
 import logging
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -78,10 +78,17 @@ async def fetch_steam_tags(appid: int, client: httpx.AsyncClient | None = None) 
     try:
         # Together, not in turn: a cold name list must reach its cache even
         # when the caller's budget runs out on a slow connection.
-        response, names = await asyncio.gather(
+        # return_exceptions: a failed half must not leave the other running
+        # unawaited.
+        results = await asyncio.gather(
             _get_response(client, STORE_ITEMS_API, {"input_json": json.dumps(query)}),
             _tag_names(client),
+            return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        response, names = cast("tuple[dict, dict[str, str]]", tuple(results))
         items = response.get("store_items") or []
         weighted = (items[0].get("tags") or []) if items else []
         if not weighted:
