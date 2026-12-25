@@ -183,6 +183,14 @@ EXPECTED_TOOLS = {
         },
         "required": set(),
     },
+    "browse_bundles": {
+        "params": {"country", "bundle_id", "tier", "limit", "offset"},
+        "required": set(),
+    },
+    "check_bundle": {
+        "params": {"games", "bundle_price", "currency", "country"},
+        "required": {"games", "bundle_price", "currency"},
+    },
     "create_session_ingest_link": {"params": {"provider"}, "required": {"provider"}},
     # --- scrape-config admin --------------------------------------------------
     "get_scrape_config": {"params": {"provider", "diagnose"}, "required": {"provider"}},
@@ -251,6 +259,12 @@ EXPECTED_ANNOTATIONS = {
     },
     # Non-idempotent (every call mints a fresh nonce) but destroys nothing:
     # outstanding links die by TTL, never by a later mint.
+    "browse_bundles": {
+        "read_only_hint": True, "idempotent_hint": True, "open_world_hint": True,
+    },
+    "check_bundle": {
+        "read_only_hint": True, "idempotent_hint": True, "open_world_hint": True,
+    },
     "create_session_ingest_link": {
         "read_only_hint": False,
         "idempotent_hint": False,
@@ -288,9 +302,9 @@ class ToolRegistrationTests(unittest.IsolatedAsyncioTestCase):
         tools = await self._tools()
         self.assertEqual(set(tools), set(EXPECTED_TOOLS))
 
-    async def test_tool_count_is_33(self):
+    async def test_tool_count_is_35(self):
         tools = await self._tools()
-        self.assertEqual(len(tools), 33)
+        self.assertEqual(len(tools), 35)
 
     async def test_parameter_names_and_required(self):
         tools = await self._tools()
