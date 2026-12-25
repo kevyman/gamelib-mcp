@@ -2210,7 +2210,7 @@ class LabelTests(unittest.IsolatedAsyncioTestCase):
             {name: apps_shared.PLATFORM_LABELS[name] for name in names},
             {
                 "steam": "Steam", "epic": "Epic Games", "gog": "GOG",
-                "switch2": "Switch 2", "ps5": "PS5", "xbox": "Xbox",
+                "switch2": "Switch 2", "ps5": "PS5", "xbox": "Xbox", "romm": "RomM",
                 "itchio": "itch.io", "ea": "EA app", "ubisoft": "Ubisoft Connect",
                 "other": "Other",
             },
@@ -2229,7 +2229,7 @@ class LabelTests(unittest.IsolatedAsyncioTestCase):
             {name: apps_shared.PLATFORM_SHORT_LABELS[name] for name in names},
             {
                 "steam": "Steam", "epic": "Epic", "gog": "GOG",
-                "switch2": "Switch 2", "ps5": "PS5", "xbox": "Xbox",
+                "switch2": "Switch 2", "ps5": "PS5", "xbox": "Xbox", "romm": "RomM",
                 "itchio": "itch.io", "ea": "EA", "ubisoft": "Ubisoft",
                 "other": "Other",
             },

@@ -183,6 +183,12 @@ EXPECTED_TOOLS = {
         },
         "required": set(),
     },
+    "list_romm_collections": {"params": {"collection_id", "limit", "offset"}, "required": set()},
+    "create_romm_collection": {"params": {"name", "rom_ids"}, "required": {"name", "rom_ids"}},
+    "edit_romm_collection": {
+        "params": {"collection_id", "action", "rom_ids"},
+        "required": {"collection_id", "action", "rom_ids"},
+    },
     "create_session_ingest_link": {"params": {"provider"}, "required": {"provider"}},
     # --- scrape-config admin --------------------------------------------------
     "get_scrape_config": {"params": {"provider", "diagnose"}, "required": {"provider"}},
@@ -251,6 +257,17 @@ EXPECTED_ANNOTATIONS = {
     },
     # Non-idempotent (every call mints a fresh nonce) but destroys nothing:
     # outstanding links die by TTL, never by a later mint.
+    "list_romm_collections": {
+        "read_only_hint": True, "idempotent_hint": True, "open_world_hint": True,
+    },
+    "create_romm_collection": {
+        "read_only_hint": False, "idempotent_hint": False, "destructive_hint": False,
+        "open_world_hint": True,
+    },
+    "edit_romm_collection": {
+        "read_only_hint": False, "idempotent_hint": True, "destructive_hint": True,
+        "open_world_hint": True,
+    },
     "create_session_ingest_link": {
         "read_only_hint": False,
         "idempotent_hint": False,
@@ -288,9 +305,9 @@ class ToolRegistrationTests(unittest.IsolatedAsyncioTestCase):
         tools = await self._tools()
         self.assertEqual(set(tools), set(EXPECTED_TOOLS))
 
-    async def test_tool_count_is_33(self):
+    async def test_tool_count_is_36(self):
         tools = await self._tools()
-        self.assertEqual(len(tools), 33)
+        self.assertEqual(len(tools), 36)
 
     async def test_parameter_names_and_required(self):
         tools = await self._tools()

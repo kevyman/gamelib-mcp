@@ -10,7 +10,7 @@ from gamelib_mcp.tools import admin, common
 class RegistryDerivationTests(unittest.TestCase):
     def test_derived_sets_match_expected_vocabulary(self):
         self.assertEqual(
-            reg.SYNCABLE_PLATFORMS, frozenset({"steam", "epic", "gog", "switch2", "ps5", "xbox"})
+            reg.SYNCABLE_PLATFORMS, frozenset({"steam", "epic", "gog", "switch2", "ps5", "xbox", "romm"})
         )
         self.assertEqual(
             reg.LIBRARY_PLATFORMS,
@@ -22,7 +22,7 @@ class RegistryDerivationTests(unittest.TestCase):
             {"nintendo": "switch2", "switch": "switch2", "uplay": "ubisoft", "origin": "ea"},
         )
         self.assertEqual(
-            reg.SYNC_METADATA_PLATFORMS, ("steam", "epic", "gog", "switch2", "ps5", "xbox")
+            reg.SYNC_METADATA_PLATFORMS, ("steam", "epic", "gog", "switch2", "ps5", "xbox", "romm")
         )
         self.assertEqual(reg.INSPECTOR_PLATFORM_ALIASES, {"switch2": "nintendo"})
 
